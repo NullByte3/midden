@@ -1,9 +1,10 @@
 //! Reachability, root paths, the weakly-held set and the dominator tree. `d` dominates `o` when every
 //! root path to `o` passes through `d`; the bytes under `d` are its retained size.
 
+use std::cmp::Reverse;
 use std::sync::atomic::Ordering::Relaxed;
 
-use super::dump::{Dump, NONE};
+use super::dump::{Dump, FastMap, NONE};
 use super::graph::Graph;
 use super::parallel;
 use super::store::{Bits, Column};
@@ -594,24 +595,36 @@ pub fn dominators(graph: &Graph, dump: &Dump) -> DominatorTree {
     }
 
     // Retained and subtree sizes: leaves first, then reverse preorder visits children before parents.
-    let mut subtree_bytes = Column::<u64>::zeroed(vertex_count);
+    // The bytes under each vertex, the low four here: a vertex holding 4 GiB or more is marked in
+    // `carried` and has the rest in `high`.
+    let mut subtree_bytes = Column::<u32>::zeroed(vertex_count);
     parallel::chunks(&mut subtree_bytes[1..], |start, part| {
         for (bytes, &object) in part.iter_mut().zip(&vertex[start + 1..]) {
-            *bytes = u64::from(dump.objects.shallow(object as usize));
+            *bytes = dump.objects.shallow(object as usize);
         }
     });
     let mut size = parallel::filled(vertex_count, 1u32);
+    let mut high: FastMap<u32, u64> = FastMap::default();
+    let mut carried = Bits::new(vertex_count);
     {
         let (bytes, counts) = (subtree_bytes.atomics(), size.atomics());
-        parallel::ranges(object_count, |lo, hi| {
+        let add = |owner: u32, total: u64, count: u32, over: &mut Vec<(u32, u64)>| {
+            let (owner, low) = (owner - 1, total as u32);
+            let wrapped = bytes[owner as usize].fetch_add(low, Relaxed).checked_add(low).is_none();
+            let above = (total >> u32::BITS) + u64::from(wrapped);
+            if above != 0 {
+                over.push((owner, above));
+            }
+            counts[owner as usize].fetch_add(count, Relaxed);
+        };
+        let over = parallel::ranges(object_count, |lo, hi| {
             // Adjacent leaves often belong to the same array. Combine their contributions before
             // touching its shared counters, which otherwise serialize all workers on that array.
-            let (mut owner, mut total, mut count) = (0, 0u64, 0u32);
+            let (mut owner, mut total, mut count, mut over) = (0, 0u64, 0u32, Vec::new());
             for (object, (&leaf, &number)) in (lo..hi).zip(idom[lo..hi].iter().zip(&dfs_number[lo..hi])) {
                 if number == LEAF && leaf != 0 {
                     if leaf != owner && count != 0 {
-                        bytes[owner as usize - 1].fetch_add(total, Relaxed);
-                        counts[owner as usize - 1].fetch_add(count, Relaxed);
+                        add(owner, total, count, &mut over);
                         (total, count) = (0, 0);
                     }
                     owner = leaf;
@@ -620,20 +633,31 @@ pub fn dominators(graph: &Graph, dump: &Dump) -> DominatorTree {
                 }
             }
             if count != 0 {
-                bytes[owner as usize - 1].fetch_add(total, Relaxed);
-                counts[owner as usize - 1].fetch_add(count, Relaxed);
+                add(owner, total, count, &mut over);
             }
+            over
         });
+        for (owner, above) in over.into_iter().flatten() {
+            *high.entry(owner).or_default() += above;
+            carried.set(owner as usize);
+        }
     }
     for number in (1..vertex_count).rev() {
         let dominator = dom[number] as usize;
-        subtree_bytes[dominator] += subtree_bytes[number];
+        let (sum, wrapped) = subtree_bytes[dominator].overflowing_add(subtree_bytes[number]);
+        subtree_bytes[dominator] = sum;
+        if wrapped || carried.get(number) {
+            let above = u64::from(wrapped) + high.get(&(number as u32)).copied().unwrap_or(0);
+            *high.entry(dominator as u32).or_default() += above;
+            carried.set(dominator);
+        }
         size[dominator] += size[number];
     }
+    drop(carried);
     // Map each result back to object indices once final, so fewer arrays stand at once.
     // Leaves and unreachable objects keep their shallow size.
     let mut retained = Column::<u32>::zeroed(object_count);
-    let big = parallel::chunks(&mut retained, |start, part| {
+    let mut big = parallel::chunks(&mut retained, |start, part| {
         let mut big = Vec::new();
         for (((bytes, &number), shallow), object) in part
             .iter_mut()
@@ -641,15 +665,23 @@ pub fn dominators(graph: &Graph, dump: &Dump) -> DominatorTree {
             .zip(dump.objects.shallow_range(start, dump.objects.len()))
             .zip(start as u32..)
         {
-            let total = if number >= LEAF { u64::from(shallow) } else { subtree_bytes[number as usize] };
-            *bytes = u32::try_from(total).unwrap_or(u32::MAX);
+            *bytes = if number >= LEAF { shallow } else { subtree_bytes[number as usize] };
             if *bytes == u32::MAX {
-                big.push((object, total));
+                big.push((object, u64::from(u32::MAX)));
             }
         }
         big
     })
     .concat();
+    // Vertex 0 is the root above every object: it has no place in `retained`.
+    for (&number, &above) in high.iter().filter(|&(&number, _)| number != 0) {
+        let object = vertex[number as usize];
+        retained[object as usize] = u32::MAX;
+        big.push((object, above << u32::BITS | u64::from(subtree_bytes[number as usize])));
+    }
+    // An object pushed twice had all ones in its low four bytes: the whole size is the larger.
+    big.sort_unstable_by_key(|&(object, bytes)| (object, Reverse(bytes)));
+    big.dedup_by_key(|&mut (object, _)| object);
     drop(subtree_bytes);
     // Idoms as objects, in place: a leaf's slot held its dominator's number plus one.
     parallel::chunks(&mut idom, |start, part| {
