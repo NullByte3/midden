@@ -142,8 +142,9 @@ pub struct Indexer {
     names: Vec<String>,
     name_by_text: HashMap<String, u32>,
     name_by_id: FastMap<u64, u32>,
-    /// The sequential walk's records: each one's id and word.
-    objects: Column<[u64; 2]>,
+    /// The sequential walk's records: each one's id, and its word.
+    ids: Column<u64>,
+    words: Column<u64>,
     /// Per record, where its copied references start, or a primitive array's hash slot. Four bytes: the
     /// references are only kept while they fit.
     starts: Column<u32>,
@@ -179,7 +180,8 @@ impl Indexer {
             names: Vec::new(),
             name_by_text: HashMap::new(),
             name_by_id: FastMap::default(),
-            objects: Column::with_capacity(0),
+            ids: Column::with_capacity(0),
+            words: Column::with_capacity(0),
             starts: Column::with_capacity(0),
             parts: Vec::new(),
             max_id: 0,
@@ -247,9 +249,10 @@ impl Indexer {
         }
     }
 
-    /// Keep an object's id and word, paired: one array to fill as the walk goes.
+    /// Keep an object's id and word.
     fn keep(&mut self, id: u64, word: u64) {
-        self.objects.push([id, word]);
+        self.ids.push(id);
+        self.words.push(word);
     }
 
     /// Whether the walk copies references: the layouts are fixed and no class dump came after them.
@@ -777,33 +780,33 @@ impl Indexer {
         class_objects.sort_by_key(|&(id, _)| id);
         let (class_ids, class_words): (Vec<u64>, Vec<u64>) = class_objects.into_iter().unzip();
         let class_starts = vec![0u32; class_ids.len()];
-        let objects = std::mem::replace(&mut self.objects, Column::with_capacity(0));
+        let mut ids = std::mem::replace(&mut self.ids, Column::with_capacity(0));
+        let words = std::mem::replace(&mut self.words, Column::with_capacity(0));
         let starts = std::mem::replace(&mut self.starts, Column::with_capacity(0));
         let mut parts = std::mem::take(&mut self.parts);
         let hashes = std::mem::replace(&mut self.hashes, Column::with_capacity(0));
-        let walked = (Records::Paired(&objects), &starts[..], &hashes[..], 0);
-        let class_run = (Records::Apart(&class_ids, &class_words), &class_starts[..], &[][..], 0);
+        let walked = (Records { ids: &ids, words: &words }, &starts[..], &hashes[..], 0);
+        let class_run = (Records { ids: &class_ids, words: &class_words }, &class_starts[..], &[][..], 0);
         let read = runs_read(walked, &parts, class_run);
         // The collectors that walk regions (G1, Parallel, Serial) write by address in runs: merge the runs,
         // earlier ones first on equal ids, which is a stable sort. The first record of each id is kept. A
         // collector that walks the graph (ZGC, Shenandoah) writes in no order, and its records are sorted.
         let total: usize = read.iter().map(|run| run.0.len()).sum();
         let most_runs = (total / FRAGMENTED_RUN_LEN).max(MIN_FRAGMENTED_RUNS);
-        let mut runs: Vec<Run> = Vec::new();
-        'read: for &(records, starts, hashes, reference_base) in &read {
+        let mut splits: Vec<Stretch> = Vec::new();
+        'read: for (run, &(records, ..)) in read.iter().enumerate() {
             let mut start = 0;
             for i in 1..=records.len() {
                 if i == records.len() || records.id(i) < records.id(i - 1) {
-                    runs.push((records.range(start, i), &starts[start..i], hashes, reference_base));
+                    splits.push((run, start, i));
                     start = i;
-                    if runs.len() > most_runs {
+                    if splits.len() > most_runs {
                         break 'read;
                     }
                 }
             }
         }
-        let merged = if runs.len() > most_runs {
-            drop(runs);
+        let merged = if splits.len() > most_runs {
             let order = Order::new(&read);
             drop(read);
             // The order holds every id: the ids the workers read can go before the table is filled.
@@ -812,12 +815,25 @@ impl Indexer {
             }
             merge_sorted(&order, &runs_read(walked, &parts, class_run), self.classes.len(), keep)
         } else {
-            let merged = merge_runs(&runs, self.classes.len(), keep);
+            let runs = split_runs(&read, &splits);
+            let stretches = merge_stretches(&runs);
+            let (table_ids, counts) = merge_ids(&runs, &stretches);
+            let distinct = counts.iter().map(|count| count.0).sum::<usize>() == total;
             drop((runs, read));
-            merged
+            // With one record per id the other columns are filled without the ids as read: they go first.
+            if distinct {
+                let read_ids: Vec<Vec<u64>> =
+                    parts.iter_mut().map(|part| std::mem::take(&mut part.ids)).collect();
+                let walk_ids = std::mem::replace(&mut ids, Column::with_capacity(0));
+                std::thread::spawn(move || drop((read_ids, walk_ids)));
+            }
+            let walked = (Records { ids: &ids, words: &words }, &starts[..], &hashes[..], 0);
+            let read = runs_read(walked, &parts, class_run);
+            let runs = split_runs(&read, &splits);
+            merge_runs(&runs, &stretches, &counts, table_ids, distinct, self.classes.len(), keep)
         };
         // Freeing what the walk read takes a while, and nothing waits for it.
-        std::thread::spawn(move || drop((parts, objects, starts, hashes)));
+        std::thread::spawn(move || drop((parts, ids, words, starts, hashes)));
         let table = ObjectTable::from_steps(&self.classes, sizing, merged.ids, merged.shapes);
         for (class, count) in self.classes.iter_mut().zip(merged.instances) {
             class.instances = count;
@@ -826,43 +842,31 @@ impl Indexer {
     }
 }
 
-/// Records as the walk kept them: each one's id and word, paired by the sequential walk, apart in a
-/// worker's part. The words give the count: a part's ids go once they are sorted.
+/// Records as the walk kept them: each one's id, and its word. The words give the count: the ids go once
+/// they are sorted or merged.
 #[derive(Clone, Copy)]
-enum Records<'a> {
-    Paired(&'a [[u64; 2]]),
-    Apart(&'a [u64], &'a [u64]),
+struct Records<'a> {
+    ids: &'a [u64],
+    words: &'a [u64],
 }
 
 impl<'a> Records<'a> {
     fn len(self) -> usize {
-        match self {
-            Records::Paired(records) => records.len(),
-            Records::Apart(_, words) => words.len(),
-        }
+        self.words.len()
     }
 
     #[inline]
     fn id(self, at: usize) -> u64 {
-        match self {
-            Records::Paired(records) => records[at][0],
-            Records::Apart(ids, _) => ids[at],
-        }
+        self.ids[at]
     }
 
     #[inline]
     fn word(self, at: usize) -> u64 {
-        match self {
-            Records::Paired(records) => records[at][1],
-            Records::Apart(_, words) => words[at],
-        }
+        self.words[at]
     }
 
     fn range(self, start: usize, end: usize) -> Records<'a> {
-        match self {
-            Records::Paired(records) => Records::Paired(&records[start..end]),
-            Records::Apart(ids, words) => Records::Apart(&ids[start..end], &words[start..end]),
-        }
+        Records { ids: self.ids.get(start..end).unwrap_or(&[]), words: &self.words[start..end] }
     }
 }
 
@@ -873,14 +877,31 @@ type Run<'a> = (Records<'a>, &'a [u32], &'a [[u64; 2]], u32);
 /// Every run of records as read, in file order: the sequential walk's, each part's, the class objects'.
 fn runs_read<'a>(walked: Run<'a>, parts: &'a [Kept], classes: Run<'a>) -> Vec<Run<'a>> {
     let parts = parts.iter().map(|part| {
-        (Records::Apart(&part.ids, &part.words), &part.starts[..], &part.hashes[..], part.reference_base)
+        (
+            Records { ids: &part.ids, words: &part.words },
+            &part.starts[..],
+            &part.hashes[..],
+            part.reference_base,
+        )
     });
     std::iter::once(walked).chain(parts).chain([classes]).filter(|run| run.0.len() > 0).collect()
 }
 
-/// The merge of sorted runs as stretches in output order, `(run, start, end)`: id order, an earlier run
-/// first on equal ids, which is a stable sort. A stretch runs from the smallest head up to the next one.
-fn merge_stretches(runs: &[Run]) -> Vec<(usize, usize, usize)> {
+/// Records `start..end` of a run.
+type Stretch = (usize, usize, usize);
+
+/// The runs in id order that the runs as read split into.
+fn split_runs<'a>(read: &[Run<'a>], splits: &[Stretch]) -> Vec<Run<'a>> {
+    let split = |&(run, start, end): &Stretch| {
+        let (records, starts, hashes, reference_base) = read[run];
+        (records.range(start, end), &starts[start..end], hashes, reference_base)
+    };
+    splits.iter().map(split).collect()
+}
+
+/// The merge of sorted runs as stretches in output order: id order, an earlier run first on equal ids,
+/// which is a stable sort. A stretch runs from the smallest head up to the next one.
+fn merge_stretches(runs: &[Run]) -> Vec<Stretch> {
     let mut at = vec![0usize; runs.len()];
     let head = |run: usize, at: &[usize]| {
         (at[run] < runs[run].0.len()).then(|| Reverse((runs[run].0.id(at[run]), run)))
@@ -1157,12 +1178,13 @@ fn merge_sorted(order: &Order, read: &[Run], class_count: usize, keep: bool) -> 
         })
     };
     let last = |unit: usize| order.id(end(unit) - 1);
-    merge_table(order.len().div_ceil(KEY_UNIT), entries, last, class_count, keep, Some(order.ids()))
+    let counts = count_stretches(order.len().div_ceil(KEY_UNIT), &entries, &last);
+    merge_table(entries, last, &counts, false, class_count, keep, order.ids())
 }
 
-/// The table's columns from runs in id order, merged.
-fn merge_runs(runs: &[Run], class_count: usize, keep: bool) -> Merged {
-    let stretches = merge_stretches(runs);
+/// The table's ids from runs in id order, merged, one of each id kept (the first), and each stretch's
+/// counts. The ids come before the other columns so that the ones the walk read can go in between.
+fn merge_ids(runs: &[Run], stretches: &[Stretch]) -> (TableIds, Counts) {
     let entries = |unit: usize| {
         let (run, start, end) = stretches[unit];
         let (records, starts, hashes, reference_base) = runs[run];
@@ -1172,12 +1194,78 @@ fn merge_runs(runs: &[Run], class_count: usize, keep: bool) -> Merged {
         let (run, _, end) = stretches[unit];
         runs[run].0.id(end - 1)
     };
-    merge_table(stretches.len(), entries, last, class_count, keep, None)
+    let last_id = |k: usize| k.checked_sub(1).map(last);
+    let counts = count_stretches(stretches.len(), &entries, &last);
+    let base = stretches.first().map_or(0, |&(run, start, _)| runs[run].0.id(start));
+    let total: usize = counts.iter().map(|count| count.0).sum();
+    // Four-byte steps when they all fit, else whole.
+    let narrow = counts.iter().all(|count| count.2);
+    let mut steps = Column::<u32>::zeroed(if narrow { total } else { 0 });
+    let mut wide = Column::<u64>::zeroed(if narrow { 0 } else { total });
+    let (mut step_rest, mut wide_rest) = (&mut steps[..], &mut wide[..]);
+    let mut tasks = Vec::new();
+    for pair in group_stretches(&counts).windows(2) {
+        let (lo, hi) = (pair[0], pair[1]);
+        let objects: usize = counts[lo..hi].iter().map(|count| count.0).sum();
+        let (step_part, rest) = std::mem::take(&mut step_rest).split_at_mut(if narrow { objects } else { 0 });
+        step_rest = rest;
+        let (wide_part, rest) = std::mem::take(&mut wide_rest).split_at_mut(if narrow { 0 } else { objects });
+        wide_rest = rest;
+        let (entries, last_id) = (&entries, &last_id);
+        tasks.push(move || {
+            let (mut at, mut previous) = (0, last_id(lo));
+            for (id, ..) in (lo..hi).flat_map(entries) {
+                if previous == Some(id) {
+                    continue;
+                }
+                previous = Some(id);
+                if narrow {
+                    step_part[at] = ((id - base) >> 3) as u32;
+                } else {
+                    wide_part[at] = id;
+                }
+                at += 1;
+            }
+        });
+    }
+    parallel::run_all(tasks);
+    let ids = if narrow { TableIds::steps(base, &steps) } else { TableIds::Wide(wide) };
+    (ids, counts)
+}
+
+/// The table's other columns from runs in id order, merged. `distinct` says every id came once: the
+/// records' ids are not read then, and may be gone.
+fn merge_runs(
+    runs: &[Run],
+    stretches: &[Stretch],
+    counts: &Counts,
+    ids: TableIds,
+    distinct: bool,
+    class_count: usize,
+    keep: bool,
+) -> Merged {
+    let entries = |unit: usize| {
+        let (run, start, end) = stretches[unit];
+        let (records, starts, hashes, reference_base) = runs[run];
+        (start..end).map(move |at| {
+            let id = if distinct { 0 } else { records.id(at) };
+            (id, records.word(at), starts[at], hashes, reference_base)
+        })
+    };
+    let last = |unit: usize| {
+        let (run, _, end) = stretches[unit];
+        runs[run].0.id(end - 1)
+    };
+    merge_table(entries, last, counts, distinct, class_count, keep, ids)
 }
 
 /// A record in id order: its id and word, where its references start (or its hash slot), the hashes the
 /// slot is in, and what to add to a reference start.
 type Entry<'a> = (u64, u64, u32, &'a [[u64; 2]], u32);
+
+/// Per stretch: the objects kept, the primitive arrays among them, and whether the ids fit four-byte
+/// steps above the lowest.
+type Counts = Vec<(usize, usize, bool)>;
 
 /// The object table's columns, merged from the walk's runs.
 struct Merged {
@@ -1188,22 +1276,17 @@ struct Merged {
     instances: Vec<u64>,
 }
 
-/// The table's columns from `units` stretches of records in id order, `entries(unit)` each and `last(unit)`
-/// its last id, one of each id kept (the first), over the workers: each stretch is counted first, so every
-/// worker knows where its stretches' objects go. `ids`, when given, are the table's ids already.
-fn merge_table<'a, I: Iterator<Item = Entry<'a>>>(
+/// Count `units` stretches of records in id order, `entries(unit)` each and `last(unit)` its last id, one
+/// of each id counted (the first), over the workers.
+fn count_stretches<'a, I: Iterator<Item = Entry<'a>>>(
     units: usize,
-    entries: impl Fn(usize) -> I + Sync,
-    last: impl Fn(usize) -> u64 + Sync,
-    class_count: usize,
-    keep: bool,
-    ids: Option<TableIds>,
-) -> Merged {
-    let last_id = |k: usize| k.checked_sub(1).map(&last);
+    entries: &(impl Fn(usize) -> I + Sync),
+    last: &(impl Fn(usize) -> u64 + Sync),
+) -> Counts {
+    let last_id = |k: usize| k.checked_sub(1).map(last);
     let base = if units == 0 { 0 } else { entries(0).next().map_or(0, |entry| entry.0) };
     let fits = |id: u64| (id - base).trailing_zeros() >= 3 && u32::try_from((id - base) >> 3).is_ok();
-    // Kept objects and primitive arrays per stretch, and whether its ids fit four bytes.
-    let counts: Vec<(usize, usize, bool)> = parallel::ranges(units, |lo, hi| {
+    parallel::ranges(units, |lo, hi| {
         (lo..hi)
             .map(|k| {
                 let (mut previous, mut kept, mut arrays, mut fit) = (last_id(k), 0, 0, true);
@@ -1219,43 +1302,52 @@ fn merge_table<'a, I: Iterator<Item = Entry<'a>>>(
             })
             .collect::<Vec<_>>()
     })
-    .concat();
+    .concat()
+}
+
+/// The stretches in groups of about equal size, a few per worker: where each group starts, then the end.
+fn group_stretches(counts: &Counts) -> Vec<usize> {
     let total: usize = counts.iter().map(|count| count.0).sum();
-    let total_arrays: usize = counts.iter().map(|count| count.1).sum();
-    // Ids not given go in as four-byte steps when they all fit, else whole.
-    let narrow = ids.is_none() && counts.iter().all(|count| count.2);
-    let whole = ids.is_none() && !narrow;
-    let mut steps = Column::<u32>::zeroed(if narrow { total } else { 0 });
-    let mut wide = Column::<u64>::zeroed(if whole { total } else { 0 });
-    let packing = Packing::new(class_count);
-    let mut words = Column::<u32>::zeroed(total);
-    let mut starts = Column::<u32>::zeroed(if keep { total } else { 0 });
-    let mut array_values = Column::<[u64; 2]>::zeroed(total_arrays);
-    // Stretches in groups of about equal size, one per worker, each writing its own slice of every column.
     let groups = parallel::threads().max(1) * 4;
     let step = total.div_ceil(groups).max(1);
     let mut bounds = vec![0usize];
     let mut filled = 0;
     for (k, count) in counts.iter().enumerate() {
         filled += count.0;
-        if filled >= step * bounds.len() && k + 1 < units {
+        if filled >= step * bounds.len() && k + 1 < counts.len() {
             bounds.push(k + 1);
         }
     }
-    bounds.push(units);
+    bounds.push(counts.len());
+    bounds
+}
+
+/// The table's columns but the ids from counted stretches of records in id order, one of each id kept (the
+/// first) unless they are `distinct`, over the workers: every worker knows where its stretches' objects go.
+fn merge_table<'a, I: Iterator<Item = Entry<'a>>>(
+    entries: impl Fn(usize) -> I + Sync,
+    last: impl Fn(usize) -> u64 + Sync,
+    counts: &Counts,
+    distinct: bool,
+    class_count: usize,
+    keep: bool,
+    ids: TableIds,
+) -> Merged {
+    let last_id = |k: usize| k.checked_sub(1).filter(|_| !distinct).map(&last);
+    let total: usize = counts.iter().map(|count| count.0).sum();
+    let total_arrays: usize = counts.iter().map(|count| count.1).sum();
+    let packing = Packing::new(class_count);
+    let mut words = Column::<u32>::zeroed(total);
+    let mut starts = Column::<u32>::zeroed(if keep { total } else { 0 });
+    let mut array_values = Column::<[u64; 2]>::zeroed(total_arrays);
     let mut tasks = Vec::new();
-    let (mut id_rest, mut wide_rest) = (&mut steps[..], &mut wide[..]);
     let (mut shape_rest, mut start_rest) = (&mut words[..], &mut starts[..]);
     let mut first_object = 0;
     let mut value_rest = &mut array_values[..];
-    for pair in bounds.windows(2) {
+    for pair in group_stretches(counts).windows(2) {
         let (lo, hi) = (pair[0], pair[1]);
         let objects: usize = counts[lo..hi].iter().map(|count| count.0).sum();
         let arrays: usize = counts[lo..hi].iter().map(|count| count.1).sum();
-        let (id_part, rest) = std::mem::take(&mut id_rest).split_at_mut(if narrow { objects } else { 0 });
-        id_rest = rest;
-        let (wide_part, rest) = std::mem::take(&mut wide_rest).split_at_mut(if whole { objects } else { 0 });
-        wide_rest = rest;
         let (shape_part, rest) = std::mem::take(&mut shape_rest).split_at_mut(objects);
         shape_rest = rest;
         let (start_part, rest) = std::mem::take(&mut start_rest).split_at_mut(if keep { objects } else { 0 });
@@ -1268,10 +1360,12 @@ fn merge_table<'a, I: Iterator<Item = Entry<'a>>>(
             let (mut at, mut array_at, mut previous) = (0, 0, last_id(lo));
             for unit in lo..hi {
                 for (id, record, start, hashes, reference_base) in entries(unit) {
-                    if previous == Some(id) {
-                        continue;
+                    if !distinct {
+                        if previous == Some(id) {
+                            continue;
+                        }
+                        previous = Some(id);
                     }
-                    previous = Some(id);
                     let (class, kind) = (word_class(record), word_kind(record));
                     instances[class as usize] += 1;
                     if kind == Kind::PrimitiveArray {
@@ -1279,11 +1373,6 @@ fn merge_table<'a, I: Iterator<Item = Entry<'a>>>(
                         array_at += 1;
                     }
                     let start = start.wrapping_add(reference_base);
-                    if narrow {
-                        id_part[at] = ((id - base) >> 3) as u32;
-                    } else if whole {
-                        wide_part[at] = id;
-                    }
                     // An instance's size comes from its class.
                     let len = if kind == Kind::Instance { 0 } else { record as u32 };
                     let (word, too_long) = packing.pack(class, kind, len);
@@ -1305,11 +1394,6 @@ fn merge_table<'a, I: Iterator<Item = Entry<'a>>>(
         instances.iter_mut().zip(part).for_each(|(total, count)| *total += count);
         long.extend(part_long);
     }
-    let ids = match ids {
-        Some(ids) => ids,
-        None if narrow => TableIds::steps(base, &steps),
-        None => TableIds::Wide(wide),
-    };
     Merged { ids, shapes: Shapes::new(words, packing, long), starts, hashes: array_values, instances }
 }
 
