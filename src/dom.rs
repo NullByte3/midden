@@ -457,6 +457,9 @@ impl Forest {
 const LEAF: u32 = NONE - 1;
 /// In-degree marker for a vertex with one referrer.
 const SINGLE: u32 = NONE;
+/// Listed predecessors in a byte: one referrer, which is not listed, and a count the byte cannot hold.
+const ONE: u8 = 1;
+const MANY: u8 = u8::MAX;
 
 /// SEMI-NCA: Lengauer-Tarjan semidominators with simple link/eval over a DFS numbering, then idoms by
 /// nearest common ancestor. Predecessor lists use DFS numbers so the hot loops walk contiguous memory.
@@ -521,6 +524,9 @@ pub fn dominators(graph: &Graph, dump: &Dump) -> DominatorTree {
     let number_of = |object: u32| Some(dfs_number[object as usize]).filter(|&number| number != LEAF);
     let mut in_degree_column = Column::<u32>::zeroed(vertex_count);
     let mut pred_offsets = Column::<u64>::zeroed(vertex_count + 1);
+    // Each vertex's listed predecessors in a byte, for the forest: the few with more than fit are in `many`.
+    let mut listed_column = Column::<u8>::zeroed(vertex_count);
+    let mut many: Vec<(u32, u32)> = Vec::new();
     {
         let in_degree = in_degree_column.atomics();
         for number in graph.roots.iter().filter_map(|&gc_root| number_of(gc_root)) {
@@ -538,6 +544,10 @@ pub fn dominators(graph: &Graph, dump: &Dump) -> DominatorTree {
             let degree = in_degree[i].load(Relaxed);
             let listed = if degree == 1 { 0 } else { degree };
             pred_offsets[i + 1] = pred_offsets[i] + u64::from(listed);
+            listed_column[i] = if degree == 1 { ONE } else { u8::try_from(degree).unwrap_or(MANY) };
+            if degree >= u32::from(MANY) {
+                many.push((i as u32, degree));
+            }
             in_degree[i].store(if degree == 1 { SINGLE } else { 0 }, Relaxed);
         }
     }
@@ -563,21 +573,26 @@ pub fn dominators(graph: &Graph, dump: &Dump) -> DominatorTree {
             }
         });
     }
-    // The fill counted every in-degree back up, so the offsets can go: walking
-    // down from the top, each vertex's list ends where the next one's starts.
-    drop(pred_offsets);
+    // The lists are filled, so the offsets and the fill's cursors can go: walking down from the top,
+    // each vertex's list ends where the next one's starts.
+    drop((pred_offsets, in_degree_column));
 
     // Semidominators, as in Lengauer-Tarjan: process vertices in reverse
     // preorder, taking the smallest semi reachable through each predecessor.
     let mut forest = Forest::new(vertex_count);
     let mut hi = predecessor_column.len();
     for vertex in (1..vertex_count).rev() {
-        if in_degree_column[vertex] == SINGLE {
-            forest.semi[vertex] = parent[vertex];
-            forest.ancestor[vertex] = parent[vertex];
-            continue;
-        }
-        let lo = hi - in_degree_column[vertex] as usize;
+        let listed = match listed_column[vertex] {
+            ONE => {
+                forest.semi[vertex] = parent[vertex];
+                forest.ancestor[vertex] = parent[vertex];
+                continue;
+            }
+            // Pushed going up the vertices, so the last is this one's going down.
+            MANY => many.pop().map_or(0, |(_, listed)| listed as usize),
+            listed => usize::from(listed),
+        };
+        let lo = hi - listed;
         for &pred in &predecessor_column[lo..hi] {
             let best = forest.eval(pred);
             if forest.semi[best as usize] < forest.semi[vertex] {
@@ -588,7 +603,7 @@ pub fn dominators(graph: &Graph, dump: &Dump) -> DominatorTree {
         forest.ancestor[vertex] = parent[vertex];
     }
     let semi = forest.semi;
-    drop((forest.label, forest.ancestor, predecessor_column, in_degree_column));
+    drop((forest.label, forest.ancestor, predecessor_column, listed_column));
 
     // Idoms (SEMI-NCA): nearest common ancestor of parent and semi in the tree so far, climbing idom
     // links, which are final for every smaller number.
