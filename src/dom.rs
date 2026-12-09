@@ -720,35 +720,13 @@ pub fn dominators(graph: &Graph, dump: &Dump) -> DominatorTree {
         size[dominator] += size[number];
     }
     drop(carried);
+    // Vertex 0 is the root above every object: it has no retained size.
+    let high: Vec<(u32, u32, u64)> = high
+        .into_iter()
+        .filter(|&(number, _)| number != 0)
+        .map(|(number, above)| (number, vertex[number as usize], above))
+        .collect();
     // Map each result back to object indices once final, so fewer arrays stand at once.
-    // Leaves and unreachable objects keep their shallow size.
-    let mut retained = Column::<u32>::zeroed(object_count);
-    let mut big = parallel::chunks(&mut retained, |start, part| {
-        let mut big = Vec::new();
-        for (((bytes, &number), shallow), object) in part
-            .iter_mut()
-            .zip(&dfs_number[start..])
-            .zip(dump.objects.shallow_range(start, dump.objects.len()))
-            .zip(start as u32..)
-        {
-            *bytes = if number >= LEAF { shallow } else { subtree_bytes[number as usize] };
-            if *bytes == u32::MAX {
-                big.push((object, u64::from(u32::MAX)));
-            }
-        }
-        big
-    })
-    .concat();
-    // Vertex 0 is the root above every object: it has no place in `retained`.
-    for (&number, &above) in high.iter().filter(|&(&number, _)| number != 0) {
-        let object = vertex[number as usize];
-        retained[object as usize] = u32::MAX;
-        big.push((object, above << u32::BITS | u64::from(subtree_bytes[number as usize])));
-    }
-    // An object pushed twice had all ones in its low four bytes: the whole size is the larger.
-    big.sort_unstable_by_key(|&(object, bytes)| (object, Reverse(bytes)));
-    big.dedup_by_key(|&mut (object, _)| object);
-    drop(subtree_bytes);
     // Idoms as objects, in place: a leaf's slot held its dominator's number plus one.
     parallel::chunks(&mut idom, |start, part| {
         for (dominator, &number) in part.iter_mut().zip(&dfs_number[start..]) {
@@ -784,6 +762,33 @@ pub fn dominators(graph: &Graph, dump: &Dump) -> DominatorTree {
         });
     }
     drop((place, vertex));
+    // Retained sizes come last, once the scratch above has gone.
+    // Leaves and unreachable objects keep their shallow size.
+    let mut retained = Column::<u32>::zeroed(object_count);
+    let mut big = parallel::chunks(&mut retained, |start, part| {
+        let mut big = Vec::new();
+        for (((bytes, &number), shallow), object) in part
+            .iter_mut()
+            .zip(&dfs_number[start..])
+            .zip(dump.objects.shallow_range(start, dump.objects.len()))
+            .zip(start as u32..)
+        {
+            *bytes = if number >= LEAF { shallow } else { subtree_bytes[number as usize] };
+            if *bytes == u32::MAX {
+                big.push((object, u64::from(u32::MAX)));
+            }
+        }
+        big
+    })
+    .concat();
+    for (number, object, above) in high {
+        retained[object as usize] = u32::MAX;
+        big.push((object, above << u32::BITS | u64::from(subtree_bytes[number as usize])));
+    }
+    // An object pushed twice had all ones in its low four bytes: the whole size is the larger.
+    big.sort_unstable_by_key(|&(object, bytes)| (object, Reverse(bytes)));
+    big.dedup_by_key(|&mut (object, _)| object);
+    drop(subtree_bytes);
     // Leaves take what is left of their dominator's range. A leaf's dominator is a vertex, whose entry
     // still holds its number.
     dfs_number.truncate(object_count + 1);
