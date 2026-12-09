@@ -221,13 +221,13 @@ fn reachability_matches_queue_across_parallel_levels() {
     for blocked in [vec![], vec![(0, 2), (2, first_leaf + 2), (3, first_leaf)]] {
         let mut actual = reach_blocking(&graph, &dump, &blocked);
         let expected = reference_parents(&edges, &graph.roots, NONE, &blocked);
-        assert_eq!(&actual.parent[..], expected);
         let count = expected.iter().filter(|&&parent| parent != NONE).count() as u64;
         assert_eq!(actual.count, count);
         assert_eq!(actual.bytes, count * 16);
         let tree = dominators(&graph, &dump);
         actual.keep_differing(&tree.idom);
         for (object, &parent) in expected.iter().enumerate() {
+            assert_eq!(actual.reached(object as u32), parent != NONE);
             assert_eq!(actual.parent(object as u32, &tree.idom), parent);
         }
     }

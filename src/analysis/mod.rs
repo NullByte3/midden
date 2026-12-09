@@ -207,7 +207,7 @@ impl<'a> Heap<'a> {
     }
 
     pub fn reachable(&self, object: u32) -> bool {
-        self.reachability.reached(object, &self.dominators.idom)
+        self.reachability.reached(object)
     }
 
     /// Alive only through soft, weak or phantom references.

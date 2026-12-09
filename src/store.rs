@@ -122,6 +122,37 @@ impl Bits {
     }
 }
 
+/// Bits that also count the set ones below an index, from a running count per word.
+pub struct Ranked {
+    bits: Bits,
+    before: Column<u32>,
+    ones: usize,
+}
+
+impl Ranked {
+    pub fn new(mut bits: Bits) -> Ranked {
+        let mut before = Column::with_capacity(bits.words().len());
+        let mut ones = 0;
+        for &word in bits.words().iter() {
+            before.push(ones);
+            ones += word.count_ones();
+        }
+        Ranked { bits, before, ones: ones as usize }
+    }
+
+    /// How many bits are set.
+    pub fn ones(&self) -> usize {
+        self.ones
+    }
+
+    /// The set bits below `index`, when its own is set.
+    pub fn rank(&self, index: usize) -> Option<usize> {
+        let (word, bit) = (index / 64, index % 64);
+        let bits = self.bits.word(word);
+        (bits >> bit & 1 != 0).then(|| (self.before[word] + (bits & ((1 << bit) - 1)).count_ones()) as usize)
+    }
+}
+
 impl<T> Extend<T> for Column<T> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, values: I) {
         self.0.extend(values);

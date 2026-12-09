@@ -282,6 +282,17 @@ impl Graph {
         self.offsets.get(object as usize) as usize..self.offsets.get(object as usize + 1) as usize
     }
 
+    /// [`Graph::span`] of each object in `lo..hi`, in order.
+    pub fn spans(&self, lo: usize, hi: usize) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        let mut start = self.offsets.get(lo) as usize;
+        (lo + 1..=hi).map(move |next| {
+            let end = self.offsets.get(next) as usize;
+            let span = start..end;
+            start = end;
+            span
+        })
+    }
+
     /// Every edge's target, object by object.
     pub fn all_targets(&self) -> &[u32] {
         &self.targets
