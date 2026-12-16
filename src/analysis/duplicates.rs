@@ -50,6 +50,9 @@ pub struct BoxedRow {
 /// Primitive arrays with less data than this are not hashed for duplicates.
 pub const MIN_ARRAY_DATA_BYTES: u32 = 16;
 
+/// The most repeated values kept per boxed class.
+const BOXED_TOP: usize = 5;
+
 const BOXED: [(&str, Ty); 8] = [
     ("java.lang.Integer", Ty::Int),
     ("java.lang.Long", Ty::Long),
@@ -209,22 +212,35 @@ impl Heap<'_> {
         boxed_classes(&self.dump.classes, &self.dump.names, self.dump.header.id_size)
     }
 
-    /// Boxed duplicates from the tallies the detail pass made.
+    /// Boxed duplicates from the tallies the index or detail pass made, in one pass over them: a heap
+    /// can hold a hundred million distinct values.
     pub fn boxed(&self, tallies: &FastMap<(u32, u64), u64>) -> Vec<BoxedRow> {
-        let mut by_class: FastMap<u32, Vec<(u64, u64)>> = FastMap::default();
+        let mut by_class: FastMap<u32, BoxedRow> = FastMap::default();
         for (&(class, bits), &count) in tallies {
-            by_class.entry(class).or_default().push((bits, count));
+            let row = by_class.entry(class).or_insert_with(|| BoxedRow {
+                class,
+                instances: 0,
+                distinct: 0,
+                wasted: 0,
+                top: Vec::new(),
+            });
+            row.instances += count;
+            row.distinct += 1;
+            // Most repeated first, the smaller value first among equals.
+            let before = |&(top_bits, top_count): &(u64, u64)| (top_count, bits) > (count, top_bits);
+            let at = row.top.partition_point(before);
+            if at < BOXED_TOP {
+                row.top.insert(at, (bits, count));
+                row.top.truncate(BOXED_TOP);
+            }
         }
         let mut rows: Vec<BoxedRow> = by_class
-            .into_iter()
-            .map(|(class, mut values)| {
-                values.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-                let shallow = u64::from(self.dump.classes[class as usize].shallow);
-                let instances = values.iter().map(|&(_, count)| count).sum();
-                let wasted = values.iter().map(|&(_, count)| (count - 1) * shallow).sum();
-                let distinct = values.len() as u64;
-                values.truncate(5);
-                BoxedRow { class, instances, distinct, wasted, top: values }
+            .into_values()
+            .map(|mut row| {
+                // Every instance but one of each value is a copy.
+                let shallow = u64::from(self.dump.classes[row.class as usize].shallow);
+                row.wasted = (row.instances - row.distinct) * shallow;
+                row
             })
             .filter(|row| row.wasted > 0)
             .collect();

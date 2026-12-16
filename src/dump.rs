@@ -7,7 +7,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use super::hash::GOLDEN_RATIO;
 use super::hprof::{Frame, Header, Piece, Root, Ty, Value};
 use super::sizes::Sizing;
-use super::store::{BLOCK, Bits, Blocked, Column};
+use super::store::{BLOCK, Blocked, Column, Ranked};
 
 pub const NONE: u32 = u32::MAX;
 
@@ -348,30 +348,21 @@ impl ObjectTable {
 /// (zero when not taken) and the grouping hash. A bit per object marks the arrays and a count per 64
 /// objects finds an array's pair.
 pub struct ArrayHashes {
-    arrays: Bits,
-    before: Column<u32>,
+    arrays: Ranked,
     values: Column<[u64; 2]>,
 }
 
 impl ArrayHashes {
     /// One pair per primitive array in `objects`, in order; `None` when the counts disagree.
     pub fn new(objects: &ObjectTable, values: Column<[u64; 2]>) -> Option<ArrayHashes> {
-        let mut arrays =
-            super::parallel::bits(objects.len(), |object| objects.kind(object) == Kind::PrimitiveArray);
-        let mut before = Column::with_capacity(arrays.words().len());
-        let mut count = 0;
-        for &word in arrays.words().iter() {
-            before.push(count);
-            count += word.count_ones();
-        }
-        (count as usize == values.len()).then_some(ArrayHashes { arrays, before, values })
+        let arrays = Ranked::new(super::parallel::bits(objects.len(), |object| {
+            objects.kind(object) == Kind::PrimitiveArray
+        }));
+        (arrays.ones() == values.len()).then_some(ArrayHashes { arrays, values })
     }
 
     pub fn get(&self, object: u32) -> Option<[u64; 2]> {
-        let (word, bit) = (object as usize / 64, object % 64);
-        let bits = self.arrays.word(word);
-        (bits >> bit & 1 != 0)
-            .then(|| self.values[(self.before[word] + (bits & ((1 << bit) - 1)).count_ones()) as usize])
+        self.arrays.rank(object as usize).map(|at| self.values[at])
     }
 
     pub fn values(&self) -> &[[u64; 2]] {

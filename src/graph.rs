@@ -11,6 +11,7 @@ use super::parallel;
 use super::source::Source;
 use super::store::{Blocked, Column};
 use crate::error::{Error, Result};
+use zerocopy::FromZeros;
 
 /// Label flag: the edge is an array element, the low bits are its index.
 pub const ARRAY_ELEMENT: u32 = 1 << 31;
@@ -36,14 +37,40 @@ impl ReferencePolicy {
 /// Targets and weak edges, as the cache stores them.
 pub type Parts<'a> = (&'a [u32], &'a [(u32, u32)]);
 
+/// An edge offset while the graph is built: four bytes when every edge has one, else eight.
+trait Offset: Copy + Send + Sync + FromZeros {
+    fn of(edge: usize) -> Self;
+    fn edge(self) -> usize;
+}
+
+impl Offset for u32 {
+    fn of(edge: usize) -> u32 {
+        edge as u32
+    }
+
+    fn edge(self) -> usize {
+        self as usize
+    }
+}
+
+impl Offset for u64 {
+    fn of(edge: usize) -> u64 {
+        edge as u64
+    }
+
+    fn edge(self) -> usize {
+        self as usize
+    }
+}
+
 /// Where each object's edges start, then the total: two bytes each above a base every block of objects.
 struct Offsets(Blocked);
 
 impl Offsets {
     // Takes the plain offsets so they are freed once packed.
     #[allow(clippy::needless_pass_by_value)]
-    fn new(offsets: Column<u64>) -> Offsets {
-        Offsets(Blocked::new(offsets.len(), |i| offsets[i]))
+    fn new<O: Offset>(offsets: Column<O>) -> Offsets {
+        Offsets(Blocked::new(offsets.len(), |i| offsets[i].edge() as u64))
     }
 
     fn get(&self, i: usize) -> u64 {
@@ -76,7 +103,7 @@ impl Labels {
     /// Code the labels of the edges `offsets` lays out, each object's from its offset to the next.
     // Takes the plain labels so they are freed once coded.
     #[allow(clippy::needless_pass_by_value)]
-    fn new(offsets: &[u64], labels: Column<u32>, dump: &Dump) -> Labels {
+    fn new<O: Offset>(offsets: &[O], labels: Column<u32>, dump: &Dump) -> Labels {
         let names = dump.names.len();
         let slot = |label: u32| match label {
             LOADER => names,
@@ -125,16 +152,16 @@ impl Labels {
         let mut tasks = Vec::new();
         for lo in (0..objects).step_by(per) {
             let hi = (lo + per).min(objects);
-            let (start, end) = (offsets[lo], offsets[hi]);
-            let (part, tail) = std::mem::take(&mut rest).split_at_mut((end - start) as usize);
+            let (start, end) = (offsets[lo].edge(), offsets[hi].edge());
+            let (part, tail) = std::mem::take(&mut rest).split_at_mut(end - start);
             rest = tail;
             let (labels, code_of) = (&labels, &code_of);
             tasks.push(move || {
                 let mut escapes = Vec::new();
                 for object in lo..hi {
                     let mut previous: Option<u32> = None;
-                    for edge in offsets[object]..offsets[object + 1] {
-                        let label = labels[edge as usize];
+                    for edge in offsets[object].edge()..offsets[object + 1].edge() {
+                        let label = labels[edge];
                         let code = if label & ARRAY_ELEMENT == 0 {
                             code_of[slot(label)]
                         } else {
@@ -144,9 +171,9 @@ impl Labels {
                             ELEMENT | u16::try_from(gap).unwrap_or(ESCAPED).min(ESCAPED)
                         };
                         if code & ESCAPED == ESCAPED {
-                            escapes.push((edge, label));
+                            escapes.push((edge as u64, label));
                         }
-                        part[(edge - start) as usize] = code;
+                        part[edge - start] = code;
                     }
                 }
                 escapes
@@ -282,6 +309,17 @@ impl Graph {
         self.offsets.get(object as usize) as usize..self.offsets.get(object as usize + 1) as usize
     }
 
+    /// [`Graph::span`] of each object in `lo..hi`, in order.
+    pub fn spans(&self, lo: usize, hi: usize) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        let mut start = self.offsets.get(lo) as usize;
+        (lo + 1..=hi).map(move |next| {
+            let end = self.offsets.get(next) as usize;
+            let span = start..end;
+            start = end;
+            span
+        })
+    }
+
     /// Every edge's target, object by object.
     pub fn all_targets(&self) -> &[u32] {
         &self.targets
@@ -371,29 +409,29 @@ pub fn build(
     references: Option<References>,
 ) -> Result<Graph> {
     let object_count = dump.objects.len();
-    // offsets[i + 1] holds object i's out-degree until the prefix sum below. Read from the dump, every slot
-    // gets a place and the holes are squeezed out after; copied ids are counted first, so only dangling
-    // ones leave holes.
-    let mut offsets = Column::<u64>::zeroed(object_count + 1);
-    parallel::chunks(&mut offsets[1..], |start, degrees| {
+    // degrees[i + 1] is object i's out-degree, and the prefix sums are the offsets. Read from the dump,
+    // every slot gets a place and the holes are squeezed out after; copied ids are counted first, so only
+    // dangling ones leave holes.
+    let mut degrees = Column::<u32>::zeroed(object_count + 1);
+    parallel::chunks(&mut degrees[1..], |start, degrees| {
         for ((degree, object), idx) in
             degrees.iter_mut().zip(dump.objects.range(start, dump.objects.len())).zip(start..)
         {
             *degree = match (object.kind, &references) {
-                (Kind::Instance, None) => dump.classes[object.class as usize].slots.len() as u64,
-                (Kind::ObjectArray, None) => u64::from(object.len),
+                (Kind::Instance, None) => dump.classes[object.class as usize].slots.len() as u32,
+                (Kind::ObjectArray, None) => object.len,
                 (Kind::Instance, Some(references)) => {
                     let class = &dump.classes[object.class as usize];
                     let kept_referent = reference_policy.keeps(class.ref_kind.unwrap_or(RefKind::Weak));
                     let start = references.starts[idx] as usize;
                     let copied = &references.copied.ids[start..start + class.slots.len()];
                     let edge = |(slot, &id): (&Slot, &u32)| id != 0 && (kept_referent || !slot.weak);
-                    class.slots.iter().zip(copied).filter(|&pair| edge(pair)).count() as u64
+                    class.slots.iter().zip(copied).filter(|&pair| edge(pair)).count() as u32
                 }
                 (Kind::ObjectArray, Some(references)) => {
                     let start = references.starts[idx] as usize;
                     let copied = &references.copied.ids[start..start + object.len as usize];
-                    copied.iter().filter(|&&id| id != 0).count() as u64
+                    copied.iter().filter(|&&id| id != 0).count() as u32
                 }
                 (Kind::PrimitiveArray | Kind::Class, _) => 0,
             };
@@ -406,23 +444,51 @@ pub fn build(
     for (class_idx, class) in dump.classes.iter().enumerate() {
         if let Some(idx) = class.dumped.then(|| dump.lookup(class.id)).flatten() {
             let statics = class.statics.iter().filter(|field| field.ty == Ty::Object);
-            let edges = statics.filter(|field| static_edge(field.value.bits())).count() as u64;
+            let edges = statics.filter(|field| static_edge(field.value.bits())).count() as u32;
             class_slots.push((idx, class_idx as u32));
-            offsets[idx as usize + 1] += edges + u64::from(static_edge(class.loader));
+            degrees[idx as usize + 1] += edges + u32::from(static_edge(class.loader));
         }
     }
-    for i in 0..object_count {
-        offsets[i + 1] += offsets[i];
+    let total: u64 = parallel::ranges(degrees.len(), |lo, hi| {
+        degrees[lo..hi].iter().map(|&degree| u64::from(degree)).sum::<u64>()
+    })
+    .into_iter()
+    .sum();
+    usize::try_from(total).map_err(|_| Error::Dump("too many references for this machine".into()))?;
+    if u32::try_from(total).is_ok() {
+        for i in 0..object_count {
+            degrees[i + 1] += degrees[i];
+        }
+        return lay_out(dump, source, reference_policy, references, degrees, &class_slots);
     }
-    let total = usize::try_from(offsets[object_count])
-        .map_err(|_| Error::Dump("too many references for this machine".into()))?;
+    let mut offsets = Column::<u64>::zeroed(object_count + 1);
+    for i in 0..object_count {
+        offsets[i + 1] = offsets[i] + u64::from(degrees[i + 1]);
+    }
+    drop(degrees);
+    lay_out(dump, source, reference_policy, references, offsets, &class_slots)
+}
+
+/// Fill the edges `offsets` has places for, a class object's from `class_slots`, and squeeze out the holes.
+fn lay_out<O: Offset>(
+    dump: &Dump,
+    source: &Source,
+    reference_policy: ReferencePolicy,
+    references: Option<References>,
+    offsets: Column<O>,
+    class_slots: &[(u32, u32)],
+) -> Result<Graph> {
+    let object_count = dump.objects.len();
+    let exact = references.is_some();
+    let static_edge = |id: u64| !exact || (id != 0 && dump.lookup(id).is_some());
+    let total = offsets[object_count].edge();
     // A target is stored plus one, leaving zero for a hole.
     let (mut target_column, mut label_column) = (Column::<u32>::zeroed(total), Column::<u32>::zeroed(total));
     let (targets, labels) = (target_column.atomics(), label_column.atomics());
     let mut dangling = 0u64;
-    for (idx, class_idx) in class_slots {
+    for &(idx, class_idx) in class_slots {
         let class = &dump.classes[class_idx as usize];
-        let mut slot = offsets[idx as usize] as usize;
+        let mut slot = offsets[idx as usize].edge();
         for field in class.statics.iter().filter(|field| field.ty == Ty::Object) {
             if let hprof::Value::Ref(id) = field.value {
                 match (id, dump.lookup(id)) {
@@ -477,11 +543,11 @@ pub fn build(
     }
 
     // Squeeze out null and dangling holes: each worker packs its range to the front, then ranges close up.
-    let mut packed = Column::<u64>::zeroed(object_count + 1);
+    let mut packed = Column::<O>::zeroed(object_count + 1);
     let blocks = parallel::chunks(&mut packed[1..], |start, ends| {
-        let (from, mut dst) = (offsets[start] as usize, offsets[start] as usize);
+        let (from, mut dst) = (offsets[start].edge(), offsets[start].edge());
         for (i, end) in (start..).zip(ends.iter_mut()) {
-            for src in offsets[i] as usize..offsets[i + 1] as usize {
+            for src in offsets[i].edge()..offsets[i + 1].edge() {
                 let target = targets[src].load(Relaxed);
                 if target != 0 {
                     targets[dst].store(target - 1, Relaxed);
@@ -489,7 +555,7 @@ pub fn build(
                     dst += 1;
                 }
             }
-            *end = (dst - from) as u64;
+            *end = O::of(dst - from);
         }
         (start + ends.len(), from, dst)
     });
@@ -502,7 +568,7 @@ pub fn build(
             labels.copy_within(from..upto, dst);
         }
         if dst > 0 {
-            packed[start + 1..=end].iter_mut().for_each(|offset| *offset += dst as u64);
+            packed[start + 1..=end].iter_mut().for_each(|offset| *offset = O::of(offset.edge() + dst));
         }
         (dst, start) = (dst + upto - from, end);
     }
@@ -518,10 +584,10 @@ pub fn build(
 
 /// Turn the copied ids into edges, a range of objects per worker, packed as counted. The same rules as
 /// [`Filler`]: a referent the policy does not keep goes to the weak list, an id the dump lacks is dangling.
-fn resolve(
+fn resolve<O: Offset>(
     dump: &Dump,
     references: &References,
-    offsets: &[u64],
+    offsets: &[O],
     targets: &[AtomicU32],
     labels: &[AtomicU32],
     reference_policy: ReferencePolicy,
@@ -529,7 +595,7 @@ fn resolve(
     parallel::ranges(dump.objects.len(), |lo, hi| {
         let (mut weak, mut dangling) = (Vec::new(), 0u64);
         for (idx, object) in (lo as u32..).zip(dump.objects.range(lo, hi)) {
-            let (start, base) = (references.starts[idx as usize] as usize, offsets[idx as usize] as usize);
+            let (start, base) = (references.starts[idx as usize] as usize, offsets[idx as usize].edge());
             match object.kind {
                 Kind::Instance => {
                     let class = &dump.classes[object.class as usize];
@@ -580,9 +646,9 @@ fn set_edge(targets: &[AtomicU32], labels: &[AtomicU32], slot: usize, target: u3
 
 /// The reference-pass sink for one chunk: writes each object's slots, which
 /// no other chunk touches, and keeps the weak edges it met.
-struct Filler<'a> {
+struct Filler<'a, O> {
     dump: &'a Dump,
-    offsets: &'a [u64],
+    offsets: &'a [O],
     targets: &'a [AtomicU32],
     labels: &'a [AtomicU32],
     weak: Vec<(u32, u32)>,
@@ -593,7 +659,7 @@ struct Filler<'a> {
     next: usize,
 }
 
-impl Filler<'_> {
+impl<O> Filler<'_, O> {
     fn index_of(&mut self, id: u64) -> Option<u32> {
         let objects = &self.dump.objects;
         let near = (self.next..objects.len().min(self.next + 2)).find(|&next| objects.id(next) == id);
@@ -605,7 +671,7 @@ impl Filler<'_> {
     }
 }
 
-impl Sink for Filler<'_> {
+impl<O: Offset> Sink for Filler<'_, O> {
     fn instance(&mut self, id: u64, _class_id: u64, body: Body) -> io::Result<()> {
         let Some(idx) = self.index_of(id) else { return Ok(()) };
         let class = self.dump.class_of(idx);
@@ -614,7 +680,7 @@ impl Sink for Filler<'_> {
         }
         let id_size = self.dump.header.id_size as usize;
         let bytes = body.bytes()?;
-        let base = self.offsets[idx as usize] as usize;
+        let base = self.offsets[idx as usize].edge();
         for (k, slot) in class.slots.iter().enumerate() {
             let Some(raw) = bytes.get(slot.offset as usize..slot.offset as usize + id_size) else { break };
             let target = be_uint(raw);
@@ -637,7 +703,7 @@ impl Sink for Filler<'_> {
             return Ok(());
         }
         let id_size = self.dump.header.id_size as usize;
-        let base = self.offsets[idx as usize] as usize;
+        let base = self.offsets[idx as usize].edge();
         let mut element_index = 0usize;
         body.chunks(IO_BUFFER_SIZE, |chunk| {
             for raw in chunk.chunks_exact(id_size) {

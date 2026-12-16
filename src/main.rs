@@ -346,10 +346,7 @@ fn read_details(heap: &Heap, source: &Source, view: &View) -> Result<Details> {
     let buffers = if shows(Section::Direct) { heap.direct_buffers() } else { Vec::new() };
     request.want.extend(heap.direct_wants(&buffers));
     add_search(heap, &strings, &mut request, view.find.as_deref(), view.filter.as_deref())?;
-    let mut fetched = detail::fetch(source, dump, request)?;
-    if let Some(boxed) = dump.boxed_values.as_ref().filter(|_| shows(Section::Boxed)) {
-        fetched.boxed.clone_from(boxed);
-    }
+    let fetched = detail::fetch(source, dump, request)?;
 
     let names = dump
         .threads
@@ -371,7 +368,8 @@ fn read_details(heap: &Heap, source: &Source, view: &View) -> Result<Details> {
         inputs.array_duplicates = Some(heap.array_duplicates(&arrays, |array| hash_of(array, 1)));
     }
     if shows(Section::Boxed) {
-        inputs.boxed = heap.boxed(&fetched.boxed);
+        // The index pass's tallies when it took them, else this read's.
+        inputs.boxed = heap.boxed(dump.boxed_values.as_ref().unwrap_or(&fetched.boxed));
     }
     if shows(Section::Direct) {
         inputs.direct = Some(heap.direct(&buffers, &fetched));
