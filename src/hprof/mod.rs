@@ -1,11 +1,12 @@
 //! HPROF (JAVA PROFILE 1.0.x plus Android tags) read as a stream, after `HotSpot`'s heapDumper.cpp and
 //! ART's hprof.cc. Fields are big-endian; ids are `id_size` bytes (4 or 8, from the header).
 
+mod ahead;
 mod archive;
 pub mod gunzip;
 mod reader;
 
-pub use reader::{Reader, View};
+pub use reader::{Reader, ReaderParts, View};
 
 use std::io;
 
@@ -182,6 +183,8 @@ pub struct Header {
     pub timestamp_ms: u64,
 }
 
+/// A class dump record. The walk fills the same one again and again.
+#[derive(Default)]
 pub struct ClassDump {
     pub id: u64,
     pub super_id: u64,
@@ -291,10 +294,20 @@ impl<'r> Body<'r> {
         self.len
     }
 
+    /// Where in the dump it starts.
+    pub fn position(&self) -> u64 {
+        self.reader.position()
+    }
+
     /// The whole body; arrays should use [`Body::chunks`].
     pub fn bytes(self) -> io::Result<&'r [u8]> {
         let n = usize::try_from(self.len).map_err(|_| too_big())?;
         self.reader.read_bytes(n)
+    }
+
+    /// Step over the body, which must be there.
+    pub fn pass(self) -> io::Result<()> {
+        self.reader.pass(self.len)
     }
 
     pub fn chunks(self, chunk_len: usize, mut f: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
@@ -319,12 +332,13 @@ fn invalid_data(msg: String) -> io::Error {
 /// Receives records as the walker meets them; a pass implements what it needs.
 #[allow(unused_variables)]
 pub trait Sink {
-    fn utf8(&mut self, id: u64, text: &[u8]) {}
+    /// A symbol, whose text is at `at` of the dump.
+    fn utf8(&mut self, id: u64, at: u64, text: &[u8]) {}
     fn load_class(&mut self, serial: u32, id: u64, name_id: u64) {}
     fn frame(&mut self, frame: Frame) {}
     fn trace(&mut self, serial: u32, thread_serial: u32, frames: &[u64]) {}
     fn root(&mut self, root: Root) {}
-    fn class(&mut self, class: ClassDump) {}
+    fn class(&mut self, class: &ClassDump) {}
     fn instance(&mut self, id: u64, class_id: u64, body: Body) -> io::Result<()> {
         Ok(())
     }
@@ -349,9 +363,9 @@ const HEAP_DUMP_END: u8 = 0x2C;
 pub const RECORD_HEADER_LEN: u64 = 9;
 
 /// Buffer size for file reads and writes, and the step a record body is read in.
-pub const IO_BUFFER_SIZE: usize = 1 << 20;
+pub const IO_BUFFER_SIZE: usize = 1 << 18;
 
-/// Heap sub-records are cut into ranges of about this size for parallel passes.
+/// Heap sub-records are cut into ranges of about this size for parallel passes, at most.
 pub const CHUNK_SIZE: u64 = 32 << 20;
 
 /// Smaller pieces with their id range, so a read for a few objects skips pieces that cannot hold them.
@@ -380,21 +394,35 @@ pub struct Walked {
     /// Byte ranges of heap sub-records, each starting on a record boundary.
     pub chunks: Vec<(u64, u64)>,
     pub pieces: Vec<Piece>,
-    /// Heap segment bodies a split walk stepped over.
-    pub segments: Vec<(u64, u64)>,
+    /// Where the heap segments start that were left to the workers: as many as [`Heap`] says.
+    pub segments: Vec<u64>,
+    /// Some record that is no heap segment was among those.
+    pub others: bool,
 }
 
-/// Feed every record to the sink; a truncated file is reported, not an error. A `split` walk
-/// lists the heap segments that state their length instead of walking them, for the workers.
-pub fn walk(reader: &mut Reader, sink: &mut impl Sink, split: bool) -> Result<Walked> {
+/// What a walk does with the heap segments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heap {
+    Walk,
+    /// Stop before the first.
+    Before,
+    /// Step over those that state their length, and list them.
+    Around,
+}
+
+/// Feed every record to the sink; a truncated file is reported, not an error.
+pub fn walk(reader: &mut Reader, sink: &mut impl Sink, heap: Heap) -> Result<Walked> {
     let mut walked = Walked::default();
-    while !reader.at_eof() {
+    while heap != Heap::Before || walked.segments.is_empty() {
+        symbols(reader, sink);
+        if reader.at_eof() {
+            break;
+        }
         let start = reader.position();
-        match record(reader, sink, &mut walked, split) {
+        match record(reader, sink, &mut walked, heap) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                walked.truncated = true;
-                close_all(&mut walked, reader.position());
+                cut_off(&mut walked, reader.position());
                 return Ok(walked);
             }
             Err(e) => return Err(Error::Dump(format!("corrupt record at byte {start}: {e}"))),
@@ -403,11 +431,32 @@ pub fn walk(reader: &mut Reader, sink: &mut impl Sink, split: bool) -> Result<Wa
     Ok(walked)
 }
 
+/// Hand over the symbols that come next as far as they are at hand whole: there can be a million in a row.
+fn symbols(reader: &mut Reader, sink: &mut impl Sink) {
+    let (start, bytes) = (reader.position(), reader.at_hand());
+    let (header, mut at) = (RECORD_HEADER_LEN as usize + reader.id_size as usize, 0);
+    while let Some(head) = bytes.get(at..at + header).filter(|head| head[0] == UTF8) {
+        let (len, id) = head[5..].split_at(size_of::<u32>());
+        let end = at + RECORD_HEADER_LEN as usize + be_uint(len) as usize;
+        let Some(text) = bytes.get(at + header..end) else { break };
+        sink.utf8(be_uint(id), start + (at + header) as u64, text);
+        at = end;
+    }
+    reader.pass_by(at);
+}
+
+/// The file ended inside a record, at `at`: what was walked before it stands.
+pub fn cut_off(walked: &mut Walked, at: u64) {
+    walked.truncated = true;
+    close_all(walked, at);
+}
+
 /// Walk one chunk of a plain file, `[reader position, end)`; a truncated tail ends it quietly.
 pub fn walk_chunk(reader: &mut Reader, end: u64, sink: &mut impl Sink) -> Result<()> {
+    let mut class = ClassDump::default();
     while reader.position() < end {
         let start = reader.position();
-        match sub_record(reader, sink) {
+        match sub_record(reader, sink, &mut class) {
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(Error::Dump(format!("corrupt record at byte {start}: {e}"))),
@@ -416,16 +465,139 @@ pub fn walk_chunk(reader: &mut Reader, end: u64, sink: &mut impl Sink) -> Result
     Ok(())
 }
 
-/// Read the heap sub-records before the first object, `[reader position, end)`: the class dumps and roots
-/// `HotSpot` writes first. Returns where the objects start, or `end`.
-pub fn prelude(reader: &mut Reader, end: u64, sink: &mut impl Sink) -> io::Result<u64> {
-    while reader.position() < end && !reader.at_eof() {
-        if matches!(reader.peek(), INSTANCE_DUMP | OBJ_ARRAY_DUMP | PRIM_ARRAY_DUMP | PRIM_ARRAY_NODATA) {
-            break;
+/// The time in the header of the record at the reader's position, which stays there.
+pub fn time_at(reader: &mut Reader) -> io::Result<u32> {
+    let at = reader.position();
+    let header = reader.peek_at(at, RECORD_HEADER_LEN as usize);
+    header.map(|header| be_uint(&header[1..5]) as u32).ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+}
+
+/// The header of a top-level record: its tag, its time, and where its body ends.
+fn record_header(reader: &mut Reader) -> io::Result<(u8, u32, u64)> {
+    let (tag, time, len) = (reader.u8()?, reader.u32()?, u64::from(reader.u32()?));
+    Ok((tag, time, reader.position() + len))
+}
+
+/// Read up to the first object of the heap segments that start at the reader's position: the class dumps and
+/// roots `HotSpot` writes first. Returns where the object is and where its segment ends, `None` when there is
+/// no object. See [`segments`] for `known`.
+pub fn prelude(
+    reader: &mut Reader,
+    known: bool,
+    sink: &mut impl Sink,
+    walked: &mut Walked,
+) -> io::Result<Option<(u64, u64)>> {
+    let mut class = ClassDump::default();
+    while !reader.at_eof() {
+        let (tag, _, end) = record_header(reader)?;
+        if is_heap(tag, end - reader.position(), known, walked)? {
+            while reader.position() < end && !reader.at_eof() {
+                if matches!(
+                    reader.peek(),
+                    INSTANCE_DUMP | OBJ_ARRAY_DUMP | PRIM_ARRAY_DUMP | PRIM_ARRAY_NODATA
+                ) {
+                    return Ok(Some((reader.position(), end)));
+                }
+                sub_record(reader, sink, &mut class)?;
+            }
         }
-        sub_record(reader, sink)?;
+        step_to(reader, end)?;
+    }
+    Ok(None)
+}
+
+/// Walk the heap segments from the record header at the reader's position on, up to the first one at `until`
+/// or later; where that is. `last` gets the start and the end of one that goes on past `until`. Records of
+/// other kinds are an error unless they are `known`: the sink should have had them before.
+pub fn segments(
+    reader: &mut Reader,
+    until: u64,
+    known: bool,
+    sink: &mut impl Sink,
+    walked: &mut Walked,
+    last: impl Fn(u64, u64),
+) -> io::Result<u64> {
+    while reader.position() < until && !reader.at_eof() {
+        let start = reader.position();
+        let (tag, _, end) = record_header(reader)?;
+        if is_heap(tag, end - reader.position(), known, walked)? {
+            if end > until {
+                last(start, end);
+            }
+            segment(reader, end, sink, walked)?;
+        } else {
+            step_to(reader, end)?;
+        }
     }
     Ok(reader.position())
+}
+
+/// Walk the rest of a heap segment, which goes on to `end`.
+pub fn segment(reader: &mut Reader, end: u64, sink: &mut impl Sink, walked: &mut Walked) -> io::Result<()> {
+    heap(reader, Some(end), sink, walked)?;
+    step_to(reader, end)
+}
+
+/// Whether a record is a heap segment to be walked, given its tag and length.
+fn is_heap(tag: u8, len: u64, known: bool, walked: &mut Walked) -> io::Result<bool> {
+    match tag {
+        HEAP_DUMP | HEAP_DUMP_SEGMENT if len > 0 => Ok(true),
+        UTF8 | LOAD_CLASS | STACK_FRAME | STACK_TRACE if !known => {
+            walked.others = true;
+            Err(invalid_data(format!("record 0x{tag:02x} among the heap segments")))
+        }
+        HEAP_DUMP | HEAP_DUMP_SEGMENT => Err(invalid_data("a heap segment without a length".into())),
+        _ => Ok(false),
+    }
+}
+
+/// Go on where a record ends, which must not have been passed.
+fn step_to(reader: &mut Reader, end: u64) -> io::Result<()> {
+    match end.checked_sub(reader.position()) {
+        Some(0) => Ok(()),
+        Some(left) => {
+            if reader.at_eof() {
+                Ok(())
+            } else {
+                reader.skip(left)
+            }
+        }
+        None => Err(invalid_data("a heap segment overran its declared length".into())),
+    }
+}
+
+/// Places that look like the header of a heap segment, but have none after them, that a search tries.
+const MOST_TRIED: usize = 64;
+
+/// The first heap segment from the reader's position on that starts before `until`, going by its looks: a
+/// header with this time, and another where the segment ends. The reader is at the header then.
+pub fn find_segment(reader: &mut Reader, view: &View, until: u64, time: u32) -> io::Result<Option<u64>> {
+    let mut tried = 0;
+    while tried < MOST_TRIED && reader.find(HEAP_DUMP_SEGMENT, until) {
+        let at = reader.position();
+        let is_one = |header: &[u8]| {
+            matches!(header[0], HEAP_DUMP_SEGMENT | HEAP_DUMP_END)
+                && be_uint(&header[1..5]) == u64::from(time)
+        };
+        let Some(header) = reader.peek_at(at, RECORD_HEADER_LEN as usize) else { return Ok(None) };
+        if is_one(header) && header[5..] != [0; 4] {
+            let end = at + RECORD_HEADER_LEN + be_uint(&header[5..]);
+            let is_followed = match reader.peek_at(end, RECORD_HEADER_LEN as usize) {
+                _ if end == view.len => true,
+                Some(next) => is_one(next),
+                None => {
+                    tried += 1;
+                    let mut next = [0; RECORD_HEADER_LEN as usize];
+                    view.read_at(end, &mut next)? && is_one(&next)
+                }
+            };
+            if is_followed {
+                return Ok(Some(at));
+            }
+        }
+        reader.skip(1)?;
+    }
+    Ok(None)
 }
 
 /// End the open chunk at `at`, dropping it when empty.
@@ -449,12 +621,7 @@ fn close_all(walked: &mut Walked, at: u64) {
 
 /// Walk heap sub-records to `end`, or the end marker when `None`, in chunks of about `chunk_size`.
 /// A chunk runs on over an adjacent segment's header until full.
-pub fn heap(
-    reader: &mut Reader,
-    end: Option<u64>,
-    sink: &mut impl Sink,
-    walked: &mut Walked,
-) -> io::Result<()> {
+fn heap(reader: &mut Reader, end: Option<u64>, sink: &mut impl Sink, walked: &mut Walked) -> io::Result<()> {
     let mut chunk_start = match walked.chunks.last() {
         Some(&(start, stop))
             if stop + RECORD_HEADER_LEN == reader.position() && stop - start < CHUNK_SIZE =>
@@ -466,11 +633,12 @@ pub fn heap(
     };
     walked.chunks.push((chunk_start, u64::MAX));
     walked.pieces.push(Piece::open(reader.position()));
+    let mut class = ClassDump::default();
     while end.is_none_or(|end| reader.position() < end) && !reader.at_eof() {
         if end.is_none() && reader.peek() == HEAP_DUMP_END {
             break;
         }
-        let id = sub_record(reader, sink)?;
+        let id = sub_record(reader, sink, &mut class)?;
         let at = reader.position();
         let piece = walked.pieces.last_mut().expect("a piece is open");
         if id != 0 {
@@ -490,7 +658,8 @@ pub fn heap(
     Ok(())
 }
 
-fn record(reader: &mut Reader, sink: &mut impl Sink, walked: &mut Walked, split: bool) -> io::Result<()> {
+fn record(reader: &mut Reader, sink: &mut impl Sink, walked: &mut Walked, at_heap: Heap) -> io::Result<()> {
+    let start = reader.position();
     let tag = reader.u8()?;
     let _time = reader.u32()?;
     let len = u64::from(reader.u32()?);
@@ -500,8 +669,9 @@ fn record(reader: &mut Reader, sink: &mut impl Sink, walked: &mut Walked, split:
         UTF8 => {
             let id = reader.id()?;
             let n = usize::try_from(len.saturating_sub(id_size)).map_err(|_| too_big())?;
+            let at = reader.position();
             let text = reader.read_bytes(n)?;
-            sink.utf8(id, text);
+            sink.utf8(id, at, text);
         }
         LOAD_CLASS => {
             let (serial, id, _trace, name_id) = (reader.u32()?, reader.id()?, reader.u32()?, reader.id()?);
@@ -518,7 +688,12 @@ fn record(reader: &mut Reader, sink: &mut impl Sink, walked: &mut Walked, split:
             let frames: Vec<u64> = (0..frame_count).map(|_| reader.id()).collect::<io::Result<_>>()?;
             sink.trace(serial, thread_serial, &frames);
         }
-        HEAP_DUMP | HEAP_DUMP_SEGMENT if split && len > 0 => walked.segments.push((reader.position(), end)),
+        HEAP_DUMP | HEAP_DUMP_SEGMENT if at_heap == Heap::Before || (at_heap == Heap::Around && len > 0) => {
+            walked.segments.push(start);
+            if at_heap == Heap::Before {
+                return Ok(());
+            }
+        }
         // Some writers put a zero length here: the segment runs to the end marker or EOF.
         HEAP_DUMP | HEAP_DUMP_SEGMENT => heap(reader, (len > 0).then_some(end), sink, walked)?,
         _ => {}
@@ -558,7 +733,7 @@ const PRIM_ARRAY_NODATA: u8 = 0xC3;
 const HEAP_DUMP_INFO: u8 = 0xFE;
 
 /// One heap sub-record; the id it describes when it is an object, else 0.
-fn sub_record(reader: &mut Reader, sink: &mut impl Sink) -> io::Result<u64> {
+fn sub_record(reader: &mut Reader, sink: &mut impl Sink, class: &mut ClassDump) -> io::Result<u64> {
     let tag = reader.u8()?;
     let plain_root = |kind| Root { id: 0, kind, thread_serial: 0, frame: u32::MAX, trace_serial: 0 };
     let id_only_kind = |tag: u8| match tag {
@@ -602,7 +777,10 @@ fn sub_record(reader: &mut Reader, sink: &mut impl Sink) -> io::Result<u64> {
             let kind = RootKind::ThreadObject;
             sink.root(Root { id, kind, thread_serial, frame: u32::MAX, trace_serial });
         }
-        CLASS_DUMP => sink.class(class_dump(reader)?),
+        CLASS_DUMP => {
+            class_dump(reader, class)?;
+            sink.class(class);
+        }
         // One read for the fixed header: one bounds check, not four.
         INSTANCE_DUMP => {
             // id, u32 stack serial, class id, u32 body length.
@@ -669,8 +847,10 @@ fn skip_rest(reader: &mut Reader, end: u64) -> io::Result<()> {
     if pos < end { reader.skip(end - pos) } else { Ok(()) }
 }
 
-fn class_dump(reader: &mut Reader) -> io::Result<ClassDump> {
-    let (id, _trace, super_id, loader_id) = (reader.id()?, reader.u32()?, reader.id()?, reader.id()?);
+fn class_dump(reader: &mut Reader, class: &mut ClassDump) -> io::Result<()> {
+    class.id = reader.id()?;
+    let _trace = reader.u32()?;
+    (class.super_id, class.loader_id) = (reader.id()?, reader.id()?);
     let (_signers, _domain, _reserved1, _reserved2) =
         (reader.id()?, reader.id()?, reader.id()?, reader.id()?);
     // The declared instance size is recomputed from the layout.
@@ -688,14 +868,14 @@ fn class_dump(reader: &mut Reader) -> io::Result<ClassDump> {
         let (_pool_index, ty) = (reader.u16()?, read_ty(reader)?);
         read_value(reader, ty)?;
     }
-    let mut statics = Vec::new();
+    class.statics.clear();
     for _ in 0..reader.u16()? {
         let (name_id, ty) = (reader.id()?, read_ty(reader)?);
-        statics.push((name_id, ty, read_value(reader, ty)?));
+        class.statics.push((name_id, ty, read_value(reader, ty)?));
     }
-    let mut fields = Vec::new();
+    class.fields.clear();
     for _ in 0..reader.u16()? {
-        fields.push((reader.id()?, read_ty(reader)?));
+        class.fields.push((reader.id()?, read_ty(reader)?));
     }
-    Ok(ClassDump { id, super_id, loader_id, statics, fields })
+    Ok(())
 }

@@ -72,11 +72,6 @@ impl Sections {
     pub fn has(self, section: Section) -> bool {
         self.0 & 1 << section as u32 != 0
     }
-
-    /// Whether the run needs the array-hashing read.
-    pub fn needs_hashes(self) -> bool {
-        self.has(Section::Strings) || self.has(Section::Arrays)
-    }
 }
 
 /// Order of the class table.

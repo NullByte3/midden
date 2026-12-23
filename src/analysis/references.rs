@@ -2,9 +2,9 @@
 //! Finalizers and Cleaners, the phantom-side leak vectors, get their own rows.
 
 use super::{Heap, Objects};
-use crate::dom::weak_only_from;
-use crate::dump::{FastMap, NONE, RefKind};
-use crate::parallel;
+use crate::blocks::Shape;
+use crate::classes::RefKind;
+use crate::dump::{FastMap, NONE};
 
 /// One reference kind.
 pub struct ReferenceRow {
@@ -34,19 +34,16 @@ impl Heap<'_> {
 
     /// The reference kinds present, soft first.
     pub fn references(&self) -> Vec<ReferenceRow> {
-        let parts = parallel::ranges(self.dump.objects.len(), |lo, hi| {
-            let mut counts = [(0u64, 0u64); 4];
-            let mut top: Vec<FastMap<u32, u64>> = (0..4).map(|_| FastMap::default()).collect();
-            for object in lo as u32..hi as u32 {
-                let Some(kind) = self.ref_kind(object).filter(|_| self.reachable(object)) else { continue };
-                let i = kind as usize;
-                counts[i].0 += 1;
-                if let Some(referent) = self.referent_of(object) {
-                    counts[i].1 += 1;
-                    *top[i].entry(self.class(referent)).or_default() += 1;
-                }
+        let wanted = |shape: &Shape| self.dump.classes[shape.class as usize].ref_kind.is_some();
+        let start = || ([(0u64, 0u64); 4], <[FastMap<u32, u64>; 4]>::default());
+        let parts = self.dump.objects.each_of(wanted, start, |(counts, top), _, object| {
+            let Some(kind) = self.ref_kind(object).filter(|_| self.reachable(object)) else { return };
+            let i = kind as usize;
+            counts[i].0 += 1;
+            if let Some(referent) = self.referent_of(object) {
+                counts[i].1 += 1;
+                *top[i].entry(self.class(referent)).or_default() += 1;
             }
-            (counts, top)
         });
         RefKind::ALL
             .iter()
@@ -61,10 +58,9 @@ impl Heap<'_> {
                 let mut top: Vec<(u32, u64)> = by_class.into_iter().collect();
                 top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
                 top.truncate(5);
-                let (count, bytes) = weak_only_from(self.graph, self.dump, &self.reachability, |object| {
-                    self.ref_kind(object) == Some(kind)
-                });
-                ReferenceRow { kind, references, referents, only: Objects { count, bytes }, top }
+                let only = self.weak_only_from(|object| self.ref_kind(object) == Some(kind));
+                let only = Objects { count: only.objects.len() as u64, bytes: only.bytes };
+                ReferenceRow { kind, references, referents, only, top }
             })
             .filter(|row| row.references > 0)
             .collect()
@@ -87,7 +83,7 @@ impl Heap<'_> {
             if let Some(referent) = self.referent_of(member) {
                 *classes.entry(self.class(referent)).or_default() += 1;
             }
-            if queue.and_then(|label| self.graph.field(member, label)) == Some(enqueued_marker) {
+            if queue.and_then(|label| self.dump.objects.field(member, label)) == Some(enqueued_marker) {
                 enqueued += 1;
             }
         }
@@ -110,11 +106,7 @@ impl Heap<'_> {
         let is_cleaner: Vec<bool> = (0..dump.classes.len() as u32)
             .map(|class| bases.iter().any(|&base| dump.extends(class, base)))
             .collect();
-        let parts = parallel::ranges(dump.objects.len(), |lo, hi| {
-            (lo as u32..hi as u32)
-                .filter(|&object| self.reachable(object) && is_cleaner[self.class(object) as usize])
-                .count()
-        });
-        parts.iter().sum::<usize>() as u64
+        let live = &self.census.live;
+        is_cleaner.iter().zip(live).filter(|&(&cleaner, _)| cleaner).map(|(_, live)| live).sum()
     }
 }

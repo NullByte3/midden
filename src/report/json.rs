@@ -82,7 +82,7 @@ impl Render<'_, '_> {
                 "file_size": dump.file_size, "gzip": dump.gzip, "truncated": dump.truncated,
                 "taken_ms": dump.header.timestamp_ms, "sizes": dump.sizing.label(),
                 "classes": dump.classes.iter().filter(|class| class.dumped).count(), "objects": dump.objects.len(),
-                "references": heap.graph.edge_count(), "threads": dump.threads.len(),
+                "references": heap.graph.edge_count, "threads": dump.threads.len(),
                 "dangling_references": heap.graph.dangling, "dangling_roots": dump.dangling_roots,
                 "analysed_ms": elapsed.as_millis() as u64,
             },
@@ -172,7 +172,7 @@ impl Render<'_, '_> {
             out["stale_loaders"] = plan.stale.iter().map(|stale| json!({ "loader": self.loader_text(stale.object), "classes": stale.classes, "live": stale.live, "lost_names": stale.lost, "owns": stale.owns, "paths": self.path(stale.object) })).collect();
         }
         if let Some(duplicates) = plan.inputs.duplicates.as_ref().filter(|_| shows(Section::Strings)) {
-            out["duplicate_strings"] = json!({ "wasted": duplicates.wasted, "strings": duplicates.strings, "distinct": duplicates.distinct,
+            out["duplicate_strings"] = json!({ "wasted": duplicates.wasted, "strings": duplicates.arrays, "distinct": duplicates.distinct,
                 "groups": duplicates.groups.iter().take(self.top()).map(|group| json!({ "text": self.text(group.string), "copies": group.count, "wasted": group.wasted })).collect::<Value>() });
         }
         if let Some(arrays) = plan.inputs.array_duplicates.as_ref().filter(|_| shows(Section::Arrays)) {
@@ -251,8 +251,8 @@ impl Render<'_, '_> {
         let instances = heap.instances_of(class);
         json!({
             "class": self.class_row(&self.histogram_row(class)),
-            "fields": heap.dump.field_layout(class).iter().map(|(name, ty, _)| format!("{} {}", ty.name(), heap.dump.names[*name as usize])).collect::<Vec<_>>(),
-            "held_by": self.referrers_json(&heap.referrers(|object| (heap.class(object) == class).then_some(0)).into_iter().next().unwrap_or_default()),
+            "fields": heap.dump.field_layout(class).iter().map(|&(name, ty, _)| format!("{} {}", ty.name(), heap.dump.names.get(name))).collect::<Vec<_>>(),
+            "held_by": self.referrers_json(&heap.referrers_of_classes(&[class])[0]),
             "biggest": instances.iter().take(self.top()).map(|&instance| self.object_value(instance)).collect::<Value>(),
             "paths": instances.first().map_or(Value::Null, |&first| self.path(first)),
         })
@@ -262,8 +262,7 @@ impl Render<'_, '_> {
         let heap = self.heap;
         let mut out = self.object_value(object);
         out["owned_by"] = heap
-            .dominators
-            .dominators_of(heap.graph.root, object)
+            .dominators_of(object)
             .iter()
             .take(OWNERS_LISTED)
             .map(|&owner| self.object_value(owner))
@@ -278,17 +277,15 @@ impl Render<'_, '_> {
             .iter()
             .map(|&(referrer, label)| via(referrer, referrer, Some(label)))
             .collect();
-        out["retains"] = heap
-            .dominators
-            .children(object)
-            .iter()
-            .take(self.top())
-            .map(|&child| via(child, object, heap.graph.label_of(object, child)))
-            .collect();
+        let mut children = heap.children(object);
+        children.truncate(self.top());
+        let labels = heap.dump.objects.labels_of(object, &children);
+        out["retains"] =
+            children.into_iter().zip(labels).map(|(child, label)| via(child, object, label)).collect();
         out["out"] = heap
-            .graph
+            .dump
+            .objects
             .edges(object)
-            .iter()
             .take(self.top())
             .map(|(target, label)| via(target, object, Some(label)))
             .collect();

@@ -57,7 +57,7 @@ boxed, references, garbage, system, direct and baseline. Pick them with `--only`
 - Sizes follow MAT by default. `--sizes compressed` gives HotSpot's compressed-oops footprint.
 - The first run caches the index in `<dump>.midden/`, so later runs start at the report. Turn it off
   with `--no-cache`.
-- Expect about 90 bytes of RAM per object. The dump itself is streamed.
+- Expect 10 to 15 bytes of RAM per object, plus a few megabytes per thread. The dump itself is streamed.
 
 ## Benchmark
 

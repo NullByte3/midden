@@ -21,7 +21,7 @@ use clap::ValueEnum;
 
 use super::analysis::baseline::{Diff, Snapshot};
 use super::analysis::collections::Collections;
-use super::analysis::duplicates::{ArrayDuplicates, BoxedRow, Duplicates};
+use super::analysis::duplicates::{BoxedRow, Duplicates};
 use super::analysis::loaders::{LoaderRow, Stale};
 use super::analysis::native::Direct;
 use super::analysis::references::{Finalizers, ReferenceRow};
@@ -74,6 +74,9 @@ pub struct View {
     pub filter: Option<String>,
     /// Classes hidden from suspects and tables.
     pub excludes: Vec<Pattern>,
+    /// Groups of duplicates kept: a baseline takes them all, and the shell may show more than the first
+    /// report.
+    pub groups: usize,
 }
 
 impl View {
@@ -93,6 +96,7 @@ impl View {
             find: args.find.clone(),
             filter: args.filter.clone(),
             excludes: args.exclude.iter().map(|pattern| Pattern::parse(pattern)).collect(),
+            groups: if args.shell || args.baseline.is_some() { usize::MAX } else { args.top },
         })
     }
 
@@ -105,7 +109,7 @@ impl View {
 #[derive(Default)]
 pub struct Inputs {
     pub duplicates: Option<Duplicates>,
-    pub array_duplicates: Option<ArrayDuplicates>,
+    pub array_duplicates: Option<Duplicates>,
     pub boxed: Vec<BoxedRow>,
     pub direct: Option<Direct>,
     /// Strings that matched `--find`.
@@ -115,6 +119,50 @@ pub struct Inputs {
     pub baseline: Option<Snapshot>,
 }
 
+/// Find the root paths of these objects ahead of the report asking for them.
+fn find_paths(heap: &Heap, count: usize, objects: &[u32]) {
+    for &object in objects {
+        heap.root_paths(object, count);
+    }
+}
+
+/// The objects on the root paths the report shows of `object`.
+fn path_objects(heap: &Heap, view: &View, object: u32) -> Vec<u32> {
+    let paths = heap.root_paths(object, view.paths);
+    paths.iter().flatten().map(|&(object, _)| object).collect()
+}
+
+/// Makes the lines of dominator trees.
+struct Trees<'a> {
+    heap: &'a Heap<'a>,
+    depth: usize,
+    /// Children that retain fewer bytes are left out.
+    floor: u64,
+    shown: Vec<u32>,
+}
+
+impl Trees<'_> {
+    fn grow(&mut self, top: u32) -> Vec<TreeRow> {
+        let mut rows = Vec::new();
+        self.add(top, None, 0, &mut rows);
+        rows
+    }
+
+    fn add(&mut self, object: u32, label: Option<u32>, depth: usize, rows: &mut Vec<TreeRow>) {
+        self.shown.push(object);
+        rows.push(TreeRow { depth, object, label, hidden: None });
+        let shows = |bytes| depth + 1 < self.depth && bytes >= self.floor;
+        let (children, hidden) = self.heap.children_matching(object, shows);
+        let labels = self.heap.dump.objects.labels_of(object, &children);
+        for (child, label) in children.into_iter().zip(labels) {
+            self.add(child, label, depth + 1, rows);
+        }
+        if hidden.0 > 0 {
+            rows.push(TreeRow { depth: depth + 1, object, label: None, hidden: Some(hidden) });
+        }
+    }
+}
+
 /// One printed line of a dominator tree: an object, or the summary of the
 /// children left unprinted under one.
 pub struct TreeRow {
@@ -122,6 +170,184 @@ pub struct TreeRow {
     pub object: u32,
     pub label: Option<u32>,
     pub hidden: Option<(u64, u64)>,
+}
+
+/// What the report prints of the heap alone, one part beside the other: it needs nothing read from the file.
+#[derive(Default)]
+pub struct Findings {
+    histogram: Vec<ClassRow>,
+    packages: Vec<(String, ClassRow)>,
+    suspects: Vec<Suspect>,
+    trees: Vec<Vec<TreeRow>>,
+    collections: Option<Collections>,
+    threads: Vec<ThreadRow>,
+    locals: Option<ThreadLocals>,
+    loaders: Vec<LoaderRow>,
+    stale: Vec<Stale>,
+    stale_referrers: Vec<Vec<Referrer>>,
+    references: Vec<ReferenceRow>,
+    finalizers: Option<Finalizers>,
+    cleaners: u64,
+    garbage: Vec<ClassRow>,
+    system_properties: Vec<(u32, u32)>,
+    shown: Vec<u32>,
+}
+
+/// Fills in the [`Findings`].
+struct Finder<'a> {
+    heap: &'a Heap<'a>,
+    view: &'a View,
+    found: Findings,
+}
+
+impl Findings {
+    /// What the sections of `view` show.
+    pub fn find(heap: &Heap, view: &View) -> Findings {
+        let found = Findings { histogram: heap.histogram(), ..Findings::default() };
+        let mut finder = Finder { heap, view, found };
+        std::thread::scope(|scope| finder.find(scope));
+        finder.found
+    }
+}
+
+impl<'a> Finder<'a> {
+    /// The sections in report order. Those that scan the whole heap on their own start on other threads
+    /// first, and are taken when their turn comes.
+    fn find<'scope>(&mut self, scope: &'scope std::thread::Scope<'scope, '_>)
+    where
+        'a: 'scope,
+    {
+        let (heap, view) = (self.heap, self.view);
+        let shows = |section: Section| view.sections.has(section);
+        let collections =
+            shows(Section::Collections).then(|| parallel::aside(scope, move || heap.collections()));
+        let loaders = shows(Section::Loaders).then(|| {
+            let histogram = self.found.histogram.clone();
+            parallel::aside(scope, move || {
+                let loaders = heap.loaders(&histogram);
+                let stale = heap.stale_loaders(&loaders);
+                let objects: Vec<u32> = stale.iter().map(|stale| stale.object).collect();
+                let referrers = heap.referrers(&objects);
+                find_paths(heap, view.paths, &objects);
+                (loaders, stale, referrers)
+            })
+        });
+        let locals = shows(Section::Locals).then(|| {
+            parallel::aside(scope, move || {
+                let locals = heap.thread_locals();
+                // What the report names their keys by.
+                find_paths(heap, 1, &locals.keys(view.top).collect::<Vec<u32>>());
+                locals
+            })
+        });
+        let trees = shows(Section::Biggest).then(|| {
+            parallel::aside(scope, move || {
+                let floor = (heap.live as f64 * view.min / 100.0) as u64;
+                let mut trees = Trees { heap, depth: view.depth, floor: floor.max(1), shown: Vec::new() };
+                let grown: Vec<Vec<TreeRow>> =
+                    heap.top_level(view.top).iter().map(|&top| trees.grow(top)).collect();
+                (grown, trees.shown)
+            })
+        });
+        let references = shows(Section::References)
+            .then(|| parallel::aside(scope, move || (heap.references(), heap.finalizers(), heap.cleaners())));
+        let garbage = shows(Section::Garbage).then(|| parallel::aside(scope, move || heap.garbage()));
+        if shows(Section::Suspects) {
+            self.plan_suspects(scope);
+        }
+        if let Some(trees) = trees {
+            let (grown, printed) = trees.take();
+            self.found.trees = grown;
+            self.found.shown.extend(printed);
+        }
+        if shows(Section::Classes) && view.by_package {
+            self.found.packages = heap.packages(&self.found.histogram);
+        }
+        if let Some(collections) = collections {
+            let collections = collections.take();
+            self.found.shown.extend(collections.sparse.iter().take(view.top).map(|sparse| sparse.object));
+            self.found.shown.extend(collections.colliding.iter().take(view.top).map(|&(object, _)| object));
+            self.found.collections = Some(collections);
+        }
+        if shows(Section::Threads) {
+            self.found.threads = heap.threads();
+            for thread in &self.found.threads {
+                self.found
+                    .shown
+                    .extend(thread.locals.iter().take(THREAD_LOCALS_SHOWN).map(|local| local.object));
+            }
+        }
+        if let Some(locals) = locals {
+            let locals = locals.take();
+            self.found.shown.extend(locals.values.iter().take(view.top).map(|local| local.value));
+            self.found.locals = Some(locals);
+        }
+        if let Some(loaders) = loaders {
+            self.plan_loaders(loaders.take());
+        }
+        if let Some(references) = references {
+            (self.found.references, self.found.finalizers, self.found.cleaners) = references.take();
+        }
+        if let Some(garbage) = garbage {
+            self.found.garbage = garbage.take();
+        }
+        if shows(Section::System) {
+            self.found.system_properties = heap.system_properties();
+            self.found
+                .shown
+                .extend(self.found.system_properties.iter().flat_map(|&(key, value)| [key, value]));
+        }
+    }
+
+    fn plan_suspects<'scope>(&mut self, scope: &'scope std::thread::Scope<'scope, '_>)
+    where
+        'a: 'scope,
+    {
+        let (heap, view) = (self.heap, self.view);
+        self.found.suspects = heap.suspects(view.suspect, &self.found.histogram, |objects| {
+            if parallel::threads() > 1 {
+                scope.spawn(move || find_paths(heap, view.paths, &objects));
+            }
+        });
+        for suspect in &self.found.suspects {
+            match suspect {
+                Suspect::Object(object) => {
+                    self.found.shown.extend(object.hops.iter().flat_map(|hop| [hop.object, hop.end]));
+                }
+                Suspect::Class(class) => self.found.shown.push(class.biggest),
+            }
+        }
+        for object in self.found.suspects.iter().map(Suspect::object).collect::<Vec<_>>() {
+            self.show_paths(object);
+        }
+    }
+
+    fn plan_loaders(
+        &mut self,
+        (loaders, stale, referrers): (Vec<LoaderRow>, Vec<Stale>, Vec<Vec<Referrer>>),
+    ) {
+        let heap = self.heap;
+        (self.found.loaders, self.found.stale, self.found.stale_referrers) = (loaders, stale, referrers);
+        for loader in self
+            .found
+            .loaders
+            .iter()
+            .take(self.view.top)
+            .map(|loader| loader.object)
+            .chain(self.found.stale.iter().map(|stale| stale.object))
+        {
+            self.found.shown.extend(heap.loader_name(loader));
+        }
+        let stale: Vec<u32> = self.found.stale.iter().map(|stale| stale.object).collect();
+        for object in stale {
+            self.show_paths(object);
+        }
+    }
+
+    /// Root paths of an object the report shows.
+    fn show_paths(&mut self, object: u32) {
+        self.found.shown.extend(path_objects(self.heap, self.view, object));
+    }
 }
 
 /// Everything the report prints, computed first so its strings are fetched in one read.
@@ -153,116 +379,59 @@ pub struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    pub fn new(heap: &'a Heap<'a>, view: &'a View, inputs: &'a Inputs) -> Result<Plan<'a>> {
-        let histogram = heap.histogram();
+    /// Plan a view. `findings` has what its sections show when that was found before.
+    pub fn new(
+        heap: &'a Heap<'a>,
+        view: &'a View,
+        inputs: &'a Inputs,
+        findings: Option<Findings>,
+    ) -> Result<Plan<'a>> {
+        let found = match findings {
+            Some(findings) => findings,
+            None if view.focused() => Findings { histogram: heap.histogram(), ..Findings::default() },
+            None => Findings::find(heap, view),
+        };
         let focus_classes =
             view.class.as_ref().map(|pattern| heap.classes_matching(pattern)).unwrap_or_default();
         let mut plan = Plan {
             heap,
             view,
-            histogram,
-            packages: Vec::new(),
-            suspects: Vec::new(),
-            trees: Vec::new(),
-            collections: None,
-            threads: Vec::new(),
-            locals: None,
-            loaders: Vec::new(),
-            stale: Vec::new(),
-            stale_referrers: Vec::new(),
-            references: Vec::new(),
-            finalizers: None,
-            cleaners: 0,
-            garbage: Vec::new(),
-            system_properties: Vec::new(),
             inputs,
+            histogram: found.histogram,
+            packages: found.packages,
+            suspects: found.suspects,
+            trees: found.trees,
+            collections: found.collections,
+            threads: found.threads,
+            locals: found.locals,
+            loaders: found.loaders,
+            stale: found.stale,
+            stale_referrers: found.stale_referrers,
+            references: found.references,
+            finalizers: found.finalizers,
+            cleaners: found.cleaners,
+            garbage: found.garbage,
+            system_properties: found.system_properties,
+            shown: found.shown,
             diff: None,
             focus_classes,
             focus_object: None,
-            shown: Vec::new(),
         };
         plan.focus_object = view.object.as_deref().map(|text| plan.resolve(text)).transpose()?;
         if view.focused() {
             plan.plan_focus();
         } else {
-            plan.plan_sections();
+            plan.plan_inputs();
         }
         Ok(plan)
     }
 
-    fn plan_sections(&mut self) {
-        std::thread::scope(|scope| self.plan_sections_in(scope));
-    }
-
-    /// The sections in report order. Those that scan the whole heap on their own start on other threads
-    /// first, and are taken when their turn comes.
-    fn plan_sections_in<'scope>(&mut self, scope: &'scope std::thread::Scope<'scope, '_>)
-    where
-        'a: 'scope,
-    {
+    /// The sections that show what was read from the file.
+    fn plan_inputs(&mut self) {
         let (heap, view) = (self.heap, self.view);
         let shows = |section: Section| view.sections.has(section);
-        let collections =
-            shows(Section::Collections).then(|| parallel::aside(scope, move || heap.collections()));
-        let loaders = shows(Section::Loaders).then(|| {
-            let histogram = self.histogram.clone();
-            parallel::aside(scope, move || {
-                let loaders = heap.loaders(&histogram);
-                let stale = heap.stale_loaders(&loaders);
-                let objects: Vec<u32> = stale.iter().map(|stale| stale.object).collect();
-                let referrers = heap.referrers(|object| objects.iter().position(|&loader| loader == object));
-                (loaders, stale, referrers)
-            })
-        });
-        let references = shows(Section::References)
-            .then(|| parallel::aside(scope, move || (heap.references(), heap.finalizers(), heap.cleaners())));
-        let garbage = shows(Section::Garbage).then(|| parallel::aside(scope, move || heap.garbage()));
-        if shows(Section::Suspects) {
-            self.plan_suspects();
-        }
-        if shows(Section::Biggest) {
-            let floor = (heap.live as f64 * view.min / 100.0) as u64;
-            for &top in heap.top_level().iter().take(view.top) {
-                let mut rows = Vec::new();
-                self.tree(top, None, 0, floor, &mut rows);
-                self.trees.push(rows);
-            }
-        }
-        if shows(Section::Classes) && view.by_package {
-            self.packages = heap.packages(&self.histogram);
-        }
-        if let Some(collections) = collections {
-            let collections = collections.take();
-            self.shown.extend(collections.sparse.iter().take(view.top).map(|sparse| sparse.object));
-            self.shown.extend(collections.colliding.iter().take(view.top).map(|&(object, _)| object));
-            self.collections = Some(collections);
-        }
-        if shows(Section::Threads) {
-            self.threads = heap.threads();
-            for thread in &self.threads {
-                self.shown.extend(thread.locals.iter().take(THREAD_LOCALS_SHOWN).map(|local| local.object));
-            }
-        }
-        if shows(Section::Locals) {
-            let locals = heap.thread_locals();
-            self.shown.extend(locals.values.iter().take(view.top).map(|local| local.value));
-            self.locals = Some(locals);
-        }
-        if let Some(loaders) = loaders {
-            self.plan_loaders(loaders.take());
-        }
         if let Some(duplicates) = self.inputs.duplicates.as_ref().filter(|_| shows(Section::Strings)) {
             self.shown.extend(duplicates.groups.iter().take(view.top).map(|group| group.string));
-        }
-        if let Some(references) = references {
-            (self.references, self.finalizers, self.cleaners) = references.take();
-        }
-        if let Some(garbage) = garbage {
-            self.garbage = garbage.take();
-        }
-        if shows(Section::System) {
-            self.system_properties = heap.system_properties();
-            self.shown.extend(self.system_properties.iter().flat_map(|&(key, value)| [key, value]));
         }
         if let Some(direct) = self.inputs.direct.as_ref().filter(|_| shows(Section::Direct)) {
             self.shown.extend(direct.buffers.iter().take(view.top).map(|buffer| buffer.object));
@@ -276,52 +445,13 @@ impl<'a> Plan<'a> {
         }
     }
 
-    fn plan_suspects(&mut self) {
-        let heap = self.heap;
-        self.suspects = heap.suspects(self.view.suspect, &self.histogram);
-        for suspect in &self.suspects {
-            match suspect {
-                Suspect::Object(object) => {
-                    self.shown.extend(object.hops.iter().flat_map(|hop| [hop.object, hop.end]));
-                }
-                Suspect::Class(class) => self.shown.push(class.biggest),
-            }
-        }
-        for object in self.suspects.iter().map(Suspect::object).collect::<Vec<_>>() {
-            self.show_paths(object);
-        }
-    }
-
-    fn plan_loaders(
-        &mut self,
-        (loaders, stale, referrers): (Vec<LoaderRow>, Vec<Stale>, Vec<Vec<Referrer>>),
-    ) {
-        let heap = self.heap;
-        (self.loaders, self.stale, self.stale_referrers) = (loaders, stale, referrers);
-        for loader in self
-            .loaders
-            .iter()
-            .take(self.view.top)
-            .map(|loader| loader.object)
-            .chain(self.stale.iter().map(|stale| stale.object))
-        {
-            self.shown.extend(heap.loader_name(loader));
-        }
-        let stale: Vec<u32> = self.stale.iter().map(|stale| stale.object).collect();
-        for object in stale {
-            self.show_paths(object);
-        }
-    }
-
     fn plan_focus(&mut self) {
         let (heap, view) = (self.heap, self.view);
         if let Some(object) = self.focus_object {
             self.shown.push(object);
-            self.shown.extend(heap.graph.edges(object).targets().take(EDGES_FETCHED));
-            self.shown.extend(
-                heap.dominators.dominators_of(heap.graph.root, object).iter().take(OWNERS_LISTED).copied(),
-            );
-            self.shown.extend(heap.dominators.children(object).iter().take(view.top).copied());
+            self.shown.extend(heap.dump.objects.edges(object).map(|(target, _)| target).take(EDGES_FETCHED));
+            self.shown.extend(heap.dominators_of(object).iter().take(OWNERS_LISTED).copied());
+            self.shown.extend(heap.children(object).iter().take(view.top).copied());
             self.shown.extend(heap.referrer_objects(object, view.top).iter().map(|&(source, _)| source));
             for (key, value) in heap.entries(object, view.top) {
                 self.shown.extend(key);
@@ -338,9 +468,7 @@ impl<'a> Plan<'a> {
         }
         for &string in self.inputs.found.iter().take(view.top) {
             self.shown.push(string);
-            self.shown.extend(
-                heap.dominators.dominators_of(heap.graph.root, string).iter().take(FOUND_OWNERS).copied(),
-            );
+            self.shown.extend(heap.dominators_of(string).iter().take(FOUND_OWNERS).copied());
             self.shown.extend(heap.referrer_objects(string, 3).iter().map(|&(source, _)| source));
         }
         let matched: Vec<u32> = self.inputs.matched.iter().take(view.top).copied().collect();
@@ -351,45 +479,20 @@ impl<'a> Plan<'a> {
     }
 
     fn show_paths(&mut self, object: u32) {
-        for path in self.heap.root_paths(object, self.view.paths) {
-            self.shown.extend(path.iter().map(|&(object, _)| object));
-        }
-    }
-
-    fn tree(&mut self, object: u32, label: Option<u32>, depth: usize, floor: u64, rows: &mut Vec<TreeRow>) {
-        let heap = self.heap;
-        self.shown.push(object);
-        rows.push(TreeRow { depth, object, label, hidden: None });
-        let mut hidden = (0u64, 0u64);
-        let children = heap.dominators.children_matching(object, |child| {
-            if depth + 1 >= self.view.depth || heap.retained(child) < floor.max(1) {
-                hidden.0 += 1;
-                hidden.1 += heap.retained(child);
-                false
-            } else {
-                true
-            }
-        });
-        for child in children {
-            let label = heap.graph.label_of(object, child);
-            self.tree(child, label, depth + 1, floor, rows);
-        }
-        if hidden.0 > 0 {
-            rows.push(TreeRow { depth: depth + 1, object, label: None, hidden: Some(hidden) });
-        }
+        self.shown.extend(path_objects(self.heap, self.view, object));
     }
 
     /// Ids to fetch before rendering: every String on show, the inspected
     /// object's own record, and the arrays whose contents get previewed.
     pub fn wants(&self) -> Vec<u64> {
-        let (dump, graph) = (self.heap.dump, self.heap.graph);
+        let dump = self.heap.dump;
         let mut want = Vec::new();
         let mut shown = self.shown.clone();
         shown.sort_unstable();
         shown.dedup();
         for object in shown {
             if self.heap.is_string(object) {
-                strings::string_ids(dump, graph, object, &mut want);
+                strings::string_ids(dump, object, &mut want);
             }
         }
         if let Some(object) = self.focus_object {
@@ -411,7 +514,7 @@ impl<'a> Plan<'a> {
         if let Some(rest) = text.strip_prefix("suspect:") {
             let index: usize =
                 rest.parse().map_err(|_| Error::Usage(format!("`{text}`: expected suspect:N")))?;
-            let suspects = heap.suspects(self.view.suspect, &self.histogram);
+            let suspects = heap.suspects(self.view.suspect, &self.histogram, |_| {});
             return suspects
                 .get(index.wrapping_sub(1))
                 .map(Suspect::object)
@@ -420,7 +523,7 @@ impl<'a> Plan<'a> {
         if let Some(rest) = text.strip_prefix("top:") {
             let index: usize = rest.parse().map_err(|_| Error::Usage(format!("`{text}`: expected top:N")))?;
             return heap
-                .top_level()
+                .top_level(index)
                 .get(index.wrapping_sub(1))
                 .copied()
                 .ok_or_else(|| Error::Usage(format!("there is no top-level object {index}")));
@@ -561,7 +664,7 @@ impl Render<'_, '_> {
     fn describe(&self, object: u32) -> String {
         let (dump, record) = (self.heap.dump, self.heap.dump.objects.get(object as usize));
         let id = dump.objects.id(object as usize);
-        let name = &dump.classes[record.class as usize].name;
+        let name = dump.classes.name(record.class);
         match record.kind {
             Kind::Class => format!("{} @0x{id:x}", self.heap.kind_text(object)),
             Kind::ObjectArray | Kind::PrimitiveArray => {
@@ -580,7 +683,7 @@ impl Render<'_, '_> {
         if !self.heap.is_string(object) {
             return None;
         }
-        strings::string_text(self.heap.dump, self.heap.graph, self.fetched, object)
+        strings::string_text(self.heap.dump, self.fetched, object)
             .map(|text| strings::preview(&text, TEXT_PREVIEW_CHARS))
     }
 
@@ -601,12 +704,12 @@ impl Render<'_, '_> {
 
     /// A dominator tree row's edge from its parent.
     fn tree_label(&self, row: &TreeRow) -> String {
-        let from = (row.depth > 0).then(|| self.heap.dominators.idom[row.object as usize]);
+        let from = (row.depth > 0).then(|| self.heap.dominator(row.object));
         self.label(from, row.label)
     }
 
     fn class_name(&self, class: u32) -> &str {
-        &self.heap.dump.classes[class as usize].name
+        self.heap.dump.classes.name(class)
     }
 
     /// `Name ×count | …` for the first `take` classes.
@@ -635,12 +738,12 @@ impl Render<'_, '_> {
 
     /// The system properties whose key and value texts were fetched.
     fn properties(&self) -> Vec<(String, String)> {
-        let (dump, graph) = (self.heap.dump, self.heap.graph);
+        let dump = self.heap.dump;
         self.plan
             .system_properties
             .iter()
             .filter_map(|&(key, value)| {
-                Some((self.text(key)?, strings::string_text(dump, graph, self.fetched, value)?))
+                Some((self.text(key)?, strings::string_text(dump, self.fetched, value)?))
             })
             .collect()
     }
@@ -668,9 +771,9 @@ impl Render<'_, '_> {
             ARRAY_ELEMENT => format!("{class} elements"),
             LOADER => format!("{class} <classloader>"),
             label if label & STATIC != 0 => {
-                format!("static {class}.{}", dump.names[(label & !STATIC) as usize])
+                format!("static {class}.{}", dump.names.get(label & !STATIC))
             }
-            label => format!("{class}.{}", dump.names[label as usize]),
+            label => format!("{class}.{}", dump.names.get(label)),
         };
         format!("{what} ×{}", commas(referrer.count))
     }

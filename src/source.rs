@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::hprof::{self, Reader, Sink, View};
+use super::hprof::{self, Reader, ReaderParts, Sink, View};
 use super::parallel;
 use crate::error::Result;
 use crate::fmt::{fmt_duration, human_bytes};
@@ -41,11 +41,14 @@ impl Source {
             if self.is_seekable() { chunks.iter().map(|&(start, end)| end - start).sum() } else { 0 },
         );
         let sinks = if let Some(view) = self.seekable.as_ref().filter(|_| !chunks.is_empty()) {
-            let results = parallel::items(chunks, |&(start, end)| -> Result<S> {
-                let mut reader = Reader::open_at(view, start, self.id_size)?;
+            let results = parallel::items_with(chunks, ReaderParts::default, |parts, &(start, end)| {
+                // The records end where the chunk does.
+                let view = View { len: end, ..view.clone() };
+                let mut reader = Reader::open_with(&view, (start, end), self.id_size, std::mem::take(parts))?;
                 reader.progress = self.progress.counter(start);
                 let mut sink = make_sink();
                 hprof::walk_chunk(&mut reader, end, &mut sink)?;
+                *parts = reader.into_parts();
                 Ok(sink)
             });
             results.into_iter().collect::<Result<Vec<S>>>()?
@@ -53,7 +56,7 @@ impl Source {
             let (mut reader, _) = Reader::open(&self.dump)?;
             reader.progress = self.progress.counter(0);
             let mut sink = make_sink();
-            hprof::walk(&mut reader, &mut sink, false)?;
+            hprof::walk(&mut reader, &mut sink, hprof::Heap::Walk)?;
             vec![sink]
         };
         self.progress.end();

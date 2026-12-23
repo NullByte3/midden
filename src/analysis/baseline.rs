@@ -100,8 +100,9 @@ impl Heap<'_> {
         let first = dump
             .classes
             .iter()
-            .filter(|class| class.loader == id)
-            .map(|class| class.name.as_str())
+            .zip(dump.classes.names())
+            .filter(|(class, _)| class.loader == id)
+            .map(|(_, name)| name)
             .min()
             .unwrap_or("");
         format!("{} {first}", dump.class_name(loader))
@@ -112,13 +113,13 @@ impl Heap<'_> {
         let dump = self.dump;
         let mut classes: HashMap<String, ClassSums> = HashMap::new();
         for row in histogram {
-            let sums = classes.entry(dump.classes[row.class as usize].name.clone()).or_default();
+            let sums = classes.entry(dump.classes.name(row.class).to_string()).or_default();
             sums.instances += row.instances;
             sums.shallow += row.shallow;
             sums.retained += row.retained;
         }
         let mut structures: HashMap<String, u64> = HashMap::new();
-        for &object in self.top_level().iter().take(STRUCTURES_COMPARED) {
+        for &object in self.top_level(STRUCTURES_COMPARED) {
             *structures.entry(self.path_key(object)).or_default() += self.retained(object);
         }
         let threads = self
@@ -166,7 +167,7 @@ impl Heap<'_> {
 
     fn structure_changes(&self, now: &Snapshot, base: &Snapshot) -> Vec<StructureChange> {
         let mut objects: HashMap<String, u32> = HashMap::new();
-        for &object in self.top_level().iter().take(STRUCTURES_COMPARED) {
+        for &object in self.top_level(STRUCTURES_COMPARED) {
             objects.entry(self.path_key(object)).or_insert(object);
         }
         let mut structures: Vec<StructureChange> = all_keys(&now.structures, &base.structures)

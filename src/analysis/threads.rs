@@ -1,5 +1,7 @@
 //! Threads: what their stacks pin, and what their thread locals hold.
 
+use std::cmp::Ordering;
+
 use super::Heap;
 use crate::dump::{FastMap, Kind, NONE};
 use crate::hprof::RootKind;
@@ -37,6 +39,19 @@ pub struct ThreadLocals {
     pub by_key: Vec<(u32, u64, u64)>,
 }
 
+impl ThreadLocals {
+    /// The keys a report names when it shows `top` of each list.
+    pub fn keys(&self, top: usize) -> impl Iterator<Item = u32> + '_ {
+        let of_values = self.values.iter().take(top).map(|local| local.key);
+        of_values.chain(self.shared(top).map(|&(key, ..)| key)).filter(|&key| key != NONE)
+    }
+
+    /// The first `top` of the keys that several threads have a value for.
+    pub fn shared(&self, top: usize) -> impl Iterator<Item = &(u32, u64, u64)> {
+        self.by_key.iter().filter(|&&(_, count, _)| count > 1).take(top)
+    }
+}
+
 impl Heap<'_> {
     /// Every thread, by memory held.
     pub fn threads(&self) -> Vec<ThreadRow> {
@@ -57,13 +72,11 @@ impl Heap<'_> {
                     .filter(|(object, _)| dump.objects.kind(*object as usize) != Kind::Class)
                     .map(|(object, root)| StackLocal { object: *object, frame: root.frame, kind: root.kind })
                     .collect();
-                locals.sort_by(|a, b| {
-                    self.retained(b.object).cmp(&self.retained(a.object)).then(a.object.cmp(&b.object))
-                });
+                locals.sort_by(|a, b| self.bigger(a.object, b.object));
                 locals.dedup_by_key(|local| local.object);
                 let locals_retained = locals
                     .iter()
-                    .filter(|local| self.dominators.idom[local.object as usize] == self.graph.root)
+                    .filter(|local| self.dominator(local.object) == self.graph.root)
                     .map(|local| self.retained(local.object))
                     .sum();
                 ThreadRow { thread: i, retained: self.retained(thread.object), locals, locals_retained }
@@ -79,15 +92,15 @@ impl Heap<'_> {
 
     /// Every value held through `Thread.threadLocals` and the inheritable map.
     pub fn thread_locals(&self) -> ThreadLocals {
-        let (graph, dump) = (self.graph, self.dump);
+        let (dump, objects) = (self.dump, &self.dump.objects);
         let mut values = Vec::new();
         let (table_label, value_label) = (self.labels.get("table"), self.labels.get("value"));
         for (i, thread) in dump.threads.iter().enumerate() {
             for field in ["threadLocals", "inheritableThreadLocals"] {
                 let Some(map) = self.field(thread.object, field) else { continue };
-                let Some(table) = table_label.and_then(|label| graph.field(map, label)) else { continue };
-                for entry in graph.edges(table).targets() {
-                    let Some(value) = value_label.and_then(|label| graph.field(entry, label)) else {
+                let Some(table) = table_label.and_then(|label| objects.field(map, label)) else { continue };
+                for (entry, _) in objects.edges(table) {
+                    let Some(value) = value_label.and_then(|label| objects.field(entry, label)) else {
                         continue;
                     };
                     let key = self.referent_of(entry).unwrap_or(NONE);
@@ -95,7 +108,10 @@ impl Heap<'_> {
                 }
             }
         }
-        values.sort_by(|a, b| b.retained.cmp(&a.retained).then(a.value.cmp(&b.value)));
+        let order = |a: u32, b: u32| objects.order(a, b);
+        values.sort_by(|a: &Local, b: &Local| {
+            b.retained.cmp(&a.retained).then_with(|| order(a.value, b.value))
+        });
         let total = values.iter().map(|local| local.retained).sum();
         let mut keys: FastMap<u32, (u64, u64)> = FastMap::default();
         for local in &values {
@@ -105,7 +121,11 @@ impl Heap<'_> {
         }
         let mut by_key: Vec<(u32, u64, u64)> =
             keys.into_iter().map(|(key, (count, retained))| (key, count, retained)).collect();
-        by_key.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+        // Keys that were collected come after any object.
+        by_key.sort_by(|a, b| {
+            let gone = (a.0 == NONE).cmp(&(b.0 == NONE));
+            b.2.cmp(&a.2).then(gone).then_with(|| if a.0 == b.0 { Ordering::Equal } else { order(a.0, b.0) })
+        });
         ThreadLocals { values, total, by_key }
     }
 }

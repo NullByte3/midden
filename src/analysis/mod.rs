@@ -8,21 +8,30 @@ pub mod garbage;
 pub mod loaders;
 pub mod native;
 pub mod references;
+pub mod survey;
 pub mod suspects;
 pub mod system;
 pub mod threads;
 
-use std::cmp::Reverse;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Mutex, OnceLock};
 
-use super::dom::{self, DominatorTree, Reachability};
-use super::dump::{Dump, FastMap, Kind, NONE, package_of};
+use self::duplicates::Duplicates;
+use super::blocks::Shape;
+use super::classes::package_of;
+use super::dom::{self, Census, DominatorTree, Grouping, Spare};
+use super::dump::{ArrayHashes, Dump, FastMap, Kind, NONE};
 use super::graph::{ARRAY_ELEMENT, Graph, LOADER};
 use super::hprof::RootKind;
+use super::objects::{self, ByClass};
 use super::parallel;
+use super::paths::{self, RootWalk};
 use super::pattern::{Pattern, short};
 use super::store::Bits;
+use super::sweep::{self, Sought};
 
 /// Referrer label flag: the source is a class object, the field a static.
 pub const STATIC: u32 = 1 << 30;
@@ -68,8 +77,19 @@ impl Labels {
 pub struct Heap<'a> {
     pub dump: &'a Dump,
     pub graph: &'a Graph,
-    pub reachability: Reachability,
-    pub dominators: DominatorTree,
+    dominators: DominatorTree,
+    /// The walk from the roots that finds root paths, as far as it had to go, and the paths found.
+    walk: Mutex<(RootWalk, KnownPaths)>,
+    /// The objects of each class, dead ones too: how many, and their shallow bytes.
+    by_class: Vec<(u64, u64)>,
+    /// What the live objects of each class add up to, and the biggest of each with the bytes it retains.
+    pub census: Census,
+    pub biggest: Vec<(u64, u32)>,
+    /// The loader and the package of each class, as a number, and the ones behind the numbers.
+    pub loader_of: Vec<u32>,
+    pub loaders: Vec<u32>,
+    package_of: Vec<u32>,
+    packages: Vec<&'a str>,
     /// Shallow bytes of every object in the dump.
     pub total: u64,
     /// Bytes reachable through strong references only: the live heap.
@@ -83,11 +103,24 @@ pub struct Heap<'a> {
     pub class_objects: FastMap<u32, u32>,
     pub labels: Labels,
     pub shapes: Vec<Option<collections::Shape>>,
+    /// By shape id: whether a hash table's node with it is the only one of its bucket, for tables whose nodes
+    /// are chained by this label.
+    alone: OnceLock<(u32, Vec<bool>)>,
     /// Classes `--exclude` hides from suspects and tables.
     excluded: Vec<bool>,
-    /// Per object: reachable only through weak referents.
-    weakly_reachable: Bits,
+    /// The objects reachable only through weak referents, ascending.
+    weakly_reachable: Vec<u32>,
 }
+
+/// Blocks whose objects a worker counts by class at a time.
+const TALLIED: usize = 16;
+
+/// Root paths by the object they lead to and how many were asked for.
+type KnownPaths = FastMap<(u32, usize), Vec<Vec<u32>>>;
+
+/// Which of the census's groupings is which.
+pub const LOADERS: usize = 0;
+const PACKAGES: usize = 1;
 
 /// A number of objects and their bytes.
 #[derive(Clone, Copy, Default)]
@@ -112,72 +145,109 @@ pub struct Referrer {
     pub count: u64,
 }
 
+impl Referrer {
+    /// Most references first.
+    fn sort(referrers: &mut [Referrer]) {
+        referrers
+            .sort_by(|a, b| b.count.cmp(&a.count).then(a.class.cmp(&b.class)).then(a.label.cmp(&b.label)));
+    }
+}
+
 impl<'a> Heap<'a> {
-    /// The heap of a dump. The BFS and the dominators only read the graph, so they run side by side, and
-    /// `meanwhile` runs on the heap once the BFS is done while the dominator tree is still being built: it
-    /// must not read the tree.
-    pub fn build<T: Send>(
+    /// The heap of a dump: its dominator tree, what is alive, and the tables the analyses share. Groups the
+    /// arrays with these hashes by content on the way, as soon as it is known which are alive: the room the
+    /// hashes take is wanted after that. The `keep` biggest groups are kept.
+    pub fn new(
         dump: &'a Dump,
         graph: &'a Graph,
         excludes: &[Pattern],
-        meanwhile: impl FnOnce(&Heap<'a>) -> T + Send,
-    ) -> (Heap<'a>, T) {
-        let live = || {
-            let mut heap = Heap::live(dump, graph, dom::reach(graph, dump));
-            heap.set_excludes(excludes);
-            let during = meanwhile(&heap);
-            (heap, during)
+        hashes: Option<ArrayHashes>,
+        keep: usize,
+    ) -> (Heap<'a>, Option<Duplicates>) {
+        let (objects, sums) = (&dump.objects, Mutex::new(ByClass::default()));
+        let tally = |step: usize| {
+            let mut some = ByClass::default();
+            for block in objects.blocks().iter().skip(step * TALLIED).take(TALLIED) {
+                objects::add_up(&mut some, block.tally(objects.shapes(), |_| true));
+            }
+            objects::add_up(&mut sums.lock().expect("no panic with the sums"), some);
         };
-        let ((mut heap, during), dominators) = match parallel::threads() {
-            1 => (live(), dom::dominators(graph, dump)),
-            _ => std::thread::scope(|scope| {
-                let bfs = scope.spawn(live);
-                let tree = dom::dominators(graph, dump);
-                (bfs.join().expect("reachability"), tree)
-            }),
+        let spare = Spare { steps: objects.blocks().len().div_ceil(TALLIED), run: &tally };
+        let is_hidden = |name: &str| excludes.iter().any(|pattern| pattern.matches(name));
+        // What is known of the classes without the dominators.
+        let tables = || {
+            let class_objects = (0..).zip(&dump.class_objects).filter(|&(_, &object)| object != NONE);
+            let class_objects: FastMap<u32, u32> =
+                class_objects.map(|(class, &object)| (object, class)).collect();
+            let hidden: Vec<bool> = dump.classes.names().map(is_hidden).collect();
+            (
+                loaders::groups(dump),
+                dense_ids(dump.classes.names().map(package_of)),
+                class_objects,
+                Labels::new(dump),
+                collections::shapes(dump),
+                hidden,
+            )
         };
-        heap.dominators = dominators;
-        heap.reachability.keep_differing(&heap.dominators.idom);
-        (heap, during)
-    }
-
-    /// A heap with liveness and its tables, and an empty dominator tree.
-    fn live(dump: &'a Dump, graph: &'a Graph, strong: Reachability) -> Heap<'a> {
-        let total = dump.total_shallow();
-        let weak = dom::weak_only(graph, dump, &strong);
+        let (mut tree, tables) = std::thread::scope(|scope| {
+            let tables = parallel::aside(scope, tables);
+            (dom::dominators(graph, dump, &spare), tables.take())
+        });
+        let ((loader_of, loaders), (package_of, packages), class_objects, labels, shapes, hidden) = tables;
+        let mut by_class = vec![(0, 0); dump.classes.len()];
+        for (class, sum) in sums.into_inner().expect("no panic with the sums") {
+            by_class[class as usize] = sum;
+        }
+        let total = by_class.iter().map(|&(_, bytes)| bytes).sum::<u64>();
+        let arrays = hashes.map(|hashes| duplicates::arrays(dump, &tree, &hashes, keep));
+        let groupings = [
+            Grouping { of: &loader_of, groups: loaders.len() },
+            Grouping { of: &package_of, groups: packages.len() },
+        ];
+        let (census, weak) = std::thread::scope(|scope| {
+            let (tree, objects) = (&tree, &dump.objects);
+            let hooked = parallel::aside(scope, || tree.hook(objects));
+            let weak = parallel::aside(scope, || {
+                let mut weak = weak_set(dump, graph, tree, |_| true);
+                weak.objects.sort_unstable();
+                weak.objects.shrink_to_fit();
+                weak
+            });
+            let census = tree.census(objects, dump.classes.len(), &groupings);
+            hooked.take();
+            (census, weak.take())
+        });
+        tree.drop_sets();
+        let biggest = tree.weigh(&dump.objects, dump.classes.len());
         let unreachable = Objects {
-            count: dump.objects.len() as u64 - strong.count - weak.count,
-            bytes: total - strong.bytes - weak.bytes,
+            count: dump.objects.len() as u64 - tree.reached - weak.objects.len() as u64,
+            bytes: total - tree.reached_bytes - weak.bytes,
         };
-        let class_objects = dump
-            .classes
-            .iter()
-            .enumerate()
-            .filter(|(_, class)| class.dumped)
-            .filter_map(|(i, class)| dump.lookup(class.id).map(|object| (object, i as u32)))
-            .collect();
-        Heap {
+        let heap = Heap {
             dump,
             graph,
-            live: strong.bytes,
-            reachability: strong,
-            dominators: DominatorTree::empty(),
+            live: tree.reached_bytes,
+            dominators: tree,
+            walk: Mutex::default(),
+            by_class,
+            census,
+            biggest,
+            loader_of,
+            loaders,
+            package_of,
+            packages,
             total,
-            weak_only: Objects { count: weak.count, bytes: weak.bytes },
+            weak_only: Objects { count: weak.objects.len() as u64, bytes: weak.bytes },
             unreachable,
             thread_names: Vec::new(),
             class_objects,
-            labels: Labels::new(dump),
-            shapes: collections::shapes(dump),
-            excluded: vec![false; dump.classes.len()],
-            weakly_reachable: weak.seen,
-        }
-    }
-
-    fn set_excludes(&mut self, patterns: &[Pattern]) {
-        for (i, class) in self.dump.classes.iter().enumerate() {
-            self.excluded[i] = patterns.iter().any(|pattern| pattern.matches(&class.name));
-        }
+            labels,
+            shapes,
+            alone: OnceLock::new(),
+            excluded: hidden,
+            weakly_reachable: weak.objects,
+        };
+        (heap, arrays)
     }
 
     pub fn excluded(&self, class: u32) -> bool {
@@ -199,7 +269,78 @@ impl<'a> Heap<'a> {
     }
 
     pub fn retained(&self, object: u32) -> u64 {
-        self.dominators.retained(object)
+        self.dominators.retained(&self.dump.objects, object)
+    }
+
+    /// The object's immediate dominator: `graph.root` for a top-level one, `NONE` if unreachable.
+    pub fn dominator(&self, object: u32) -> u32 {
+        self.dominators.above(&self.dump.objects, object)
+    }
+
+    /// The dominators above `object`, nearest first, stopping before the root.
+    pub fn dominators_of(&self, object: u32) -> Vec<u32> {
+        self.dominators.dominators_of(&self.dump.objects, object)
+    }
+
+    /// Children in the dominator tree, biggest retained first.
+    pub fn children(&self, object: u32) -> Vec<u32> {
+        self.children_matching(object, |_| true).0
+    }
+
+    /// The children that `shows` accepts by the bytes they retain, biggest first, and how many others there
+    /// are with how many bytes: there can be millions.
+    pub fn children_matching(
+        &self,
+        object: u32,
+        shows: impl Fn(u64) -> bool + Sync,
+    ) -> (Vec<u32>, (u64, u64)) {
+        let start = || (Vec::new(), (0, 0));
+        let parts = self.dominators.fold_children(
+            &self.dump.objects,
+            object,
+            start,
+            |(shown, hidden), child, bytes| {
+                if shows(bytes) {
+                    shown.push((child, bytes));
+                } else {
+                    *hidden = (hidden.0 + 1, hidden.1 + bytes);
+                }
+            },
+        );
+        let hidden = parts.iter().fold((0, 0), |sum, (_, hidden)| (sum.0 + hidden.0, sum.1 + hidden.1));
+        let mut children: Vec<(u32, u64)> = parts.into_iter().flat_map(|(shown, _)| shown).collect();
+        children.sort_unstable_by(|&a, &b| self.bigger_of(a, b));
+        (children.into_iter().map(|(child, _)| child).collect(), hidden)
+    }
+
+    /// The child `children` lists first, and the bytes it retains.
+    pub fn biggest_child(&self, object: u32) -> Option<(u32, u64)> {
+        let first = |a: Option<(u32, u64)>, b: (u32, u64)| match a {
+            Some(a) if self.bigger_of(a, b).is_le() => Some(a),
+            _ => Some(b),
+        };
+        let add = |biggest: &mut Option<(u32, u64)>, child, bytes| *biggest = first(*biggest, (child, bytes));
+        let parts = self.dominators.fold_children(&self.dump.objects, object, || None, add);
+        parts.into_iter().flatten().fold(None, first)
+    }
+
+    /// Objects with the bytes they retain: most first, then by id.
+    fn bigger_of(&self, a: (u32, u64), b: (u32, u64)) -> Ordering {
+        b.1.cmp(&a.1).then_with(|| self.dump.objects.order(a.0, b.0))
+    }
+
+    /// Most retained first, then by id.
+    pub fn bigger(&self, a: u32, b: u32) -> Ordering {
+        self.bigger_of((a, self.retained(a)), (b, self.retained(b)))
+    }
+
+    pub fn sort_biggest(&self, objects: &mut [u32]) {
+        let sized = |lo: usize, hi: usize| {
+            objects[lo..hi].iter().map(|&object| (object, self.retained(object))).collect::<Vec<_>>()
+        };
+        let mut sorted = parallel::some(objects.len(), sized).concat();
+        parallel::sort_by(&mut sorted, |&a, &b| self.bigger_of(a, b));
+        objects.iter_mut().zip(sorted).for_each(|(slot, (object, _))| *slot = object);
     }
 
     pub fn shallow(&self, object: u32) -> u64 {
@@ -207,12 +348,12 @@ impl<'a> Heap<'a> {
     }
 
     pub fn reachable(&self, object: u32) -> bool {
-        self.reachability.reached(object)
+        self.dominators.reached(&self.dump.objects, object)
     }
 
     /// Alive only through soft, weak or phantom references.
     pub fn weakly_reachable(&self, object: u32) -> bool {
-        self.weakly_reachable.get(object as usize)
+        self.weakly_reachable.binary_search(&object).is_ok()
     }
 
     pub fn class(&self, object: u32) -> u32 {
@@ -228,79 +369,41 @@ impl<'a> Heap<'a> {
         if self.live == 0 { 0.0 } else { bytes as f64 * 100.0 / self.live as f64 }
     }
 
-    /// Objects dominated by the roots alone, biggest first.
-    pub fn top_level(&self) -> &[u32] {
-        self.dominators.top_level()
+    /// Objects reachable only through the weak referents of the references `take` accepts.
+    pub fn weak_only_from(&self, take: impl Fn(u32) -> bool + Sync) -> WeakSet {
+        weak_set(self.dump, self.graph, &self.dominators, take)
+    }
+
+    /// The first `count` of the objects dominated by the roots alone, biggest first.
+    pub fn top_level(&self, count: usize) -> &[u32] {
+        self.dominators.top_level(&self.dump.objects, count)
+    }
+
+    /// How many objects are dominated by the roots alone.
+    pub fn top_level_count(&self) -> usize {
+        self.dominators.top_level_count()
     }
 
     pub fn field(&self, object: u32, name: &str) -> Option<u32> {
-        self.graph.field(object, self.labels.get(name)?)
+        self.dump.objects.field(object, self.labels.get(name)?)
     }
 
     /// The referent of a Reference object, weak or strong.
     pub fn referent_of(&self, object: u32) -> Option<u32> {
-        self.graph.referent(object, self.labels.get("referent").unwrap_or(NONE))
-    }
-
-    /// Retained bytes per group. An object dominated by another of its group is skipped,
-    /// so a list's nodes are not counted once per node.
-    pub fn grouped_retained(&self, group_of: impl Fn(u32) -> u32 + Sync, groups: usize) -> Vec<u64> {
-        let tree = &self.dominators;
-        // Each worker scans a preorder range, keeping `(end, group)` open for the topmost
-        // object of each group above; climbing from the range's first object finds those.
-        let parts = parallel::ranges(tree.preorder.len(), |lo, hi| {
-            let (mut retained, mut inside) = (vec![0u64; groups], vec![false; groups]);
-            let mut topmost: FastMap<u32, u32> = FastMap::default();
-            let mut ancestor = tree.preorder.get(lo).map_or(NONE, |&object| tree.idom[object as usize]);
-            while ancestor != NONE && ancestor != self.graph.root {
-                topmost.insert(
-                    group_of(ancestor),
-                    tree.subtree_end[tree.preorder_index[ancestor as usize] as usize],
-                );
-                ancestor = tree.idom[ancestor as usize];
-            }
-            let mut open: Vec<(u32, u32)> = topmost.into_iter().map(|(group, end)| (end, group)).collect();
-            open.sort_unstable_by(|a, b| b.cmp(a));
-            for &(_, group) in &open {
-                inside[group as usize] = true;
-            }
-            for pos in lo..hi {
-                while let Some(&(_, group)) = open.last().filter(|entry| entry.0 as usize <= pos) {
-                    inside[group as usize] = false;
-                    open.pop();
-                }
-                let object = tree.preorder[pos];
-                let group = group_of(object);
-                if !inside[group as usize] {
-                    retained[group as usize] += tree.retained(object);
-                    inside[group as usize] = true;
-                    open.push((tree.subtree_end[pos], group));
-                }
-            }
-            retained
-        });
-        (0..groups).map(|group| parts.iter().map(|part| part[group]).sum()).collect()
+        let referent = self.labels.get("referent").unwrap_or(NONE);
+        self.dump.objects.field(object, referent).or_else(|| self.graph.weak_referents(object).next())
     }
 
     /// Per class: instances, shallow bytes and retained bytes, counted the way MAT does.
     pub fn histogram(&self) -> Vec<ClassRow> {
-        let dump = self.dump;
-        let retained =
-            self.grouped_retained(|object| dump.objects.class(object as usize), dump.classes.len());
-        let shallow = parallel::ranges(dump.objects.len(), |lo, hi| {
-            let mut sums = vec![0u64; dump.classes.len()];
-            for record in dump.objects.range(lo, hi) {
-                sums[record.class as usize] += u64::from(record.shallow);
-            }
-            sums
-        });
-        let mut rows: Vec<ClassRow> = (0..dump.classes.len() as u32)
-            .filter(|&class| dump.classes[class as usize].instances > 0)
-            .map(|class| ClassRow {
+        let mut rows: Vec<ClassRow> = (0..)
+            .zip(self.by_class.iter().zip(&self.census.retained))
+            .filter(|&(_, (&(instances, _), _))| instances > 0)
+            .map(|(class, (&(instances, shallow), &retained))| ClassRow {
                 class,
-                instances: dump.classes[class as usize].instances,
-                shallow: shallow.iter().map(|part| part[class as usize]).sum(),
-                retained: retained[class as usize],
+                instances,
+                shallow,
+                retained,
             })
             .collect();
         rows.sort_by(|a, b| {
@@ -311,21 +414,16 @@ impl<'a> Heap<'a> {
 
     /// The histogram rolled up by package, retained counted once per package.
     pub fn packages(&self, histogram: &[ClassRow]) -> Vec<(String, ClassRow)> {
-        let dump = self.dump;
-        let (package_of_class, names) = dense_ids(dump.classes.iter().map(|class| package_of(&class.name)));
-        let retained = self.grouped_retained(
-            |object| package_of_class[dump.objects.class(object as usize) as usize],
-            names.len(),
-        );
-        let mut rows: Vec<(String, ClassRow)> = names
+        let mut rows: Vec<(String, ClassRow)> = self
+            .packages
             .iter()
-            .zip(retained)
-            .map(|(name, retained)| {
+            .zip(&self.census.grouped[PACKAGES])
+            .map(|(name, &retained)| {
                 (name.to_string(), ClassRow { class: NONE, instances: 0, shallow: 0, retained })
             })
             .collect();
         for class_row in histogram {
-            let row = &mut rows[package_of_class[class_row.class as usize] as usize].1;
+            let row = &mut rows[self.package_of[class_row.class as usize] as usize].1;
             row.instances += class_row.instances;
             row.shallow += class_row.shallow;
         }
@@ -336,172 +434,110 @@ impl<'a> Heap<'a> {
 
     /// The objects `object` dominates (itself included), by class, biggest first.
     pub fn retained_set(&self, object: u32) -> (Vec<ClassRow>, u64) {
-        let dominated = match self.dominators.subtree(object) {
-            [] => std::slice::from_ref(&object),
-            subtree => subtree,
+        let objects = &self.dump.objects;
+        let by_class = match self.dominators.under(objects, object) {
+            Some(under) => self.dominators.tally_under(objects, &under),
+            None => ByClass::from_iter([(self.class(object), (1, self.shallow(object)))]),
         };
-        let parts = parallel::ranges(dominated.len(), |lo, hi| {
-            let mut tally = Tally::new(self.dump.classes.len());
-            for &member in &dominated[lo..hi] {
-                tally.add(self.dump.objects.get(member as usize));
-            }
-            tally
-        });
-        parts.into_iter().reduce(Tally::merge).expect("one part at least").rows()
+        let count = by_class.values().map(|&(count, _)| count).sum();
+        (rows_of(by_class), count)
     }
 
-    /// Who references what: for every edge from a live object into an object
-    /// `slot` maps somewhere, count `(source class, field)` pairs.
-    pub fn referrers(&self, slot: impl Fn(u32) -> Option<usize> + Sync) -> Vec<Vec<Referrer>> {
-        let graph = self.graph;
-        let parts = parallel::ranges(self.dump.objects.len(), |lo, hi| {
-            let mut counts: Vec<FastMap<(u32, u32), u64>> = Vec::new();
-            for source in lo as u32..hi as u32 {
-                if !self.reachable(source) {
-                    continue;
-                }
-                let record = self.dump.objects.get(source as usize);
-                // Only a class object can be in the map; the rest skip the lookup.
-                let class_object =
-                    if record.kind == Kind::Class { self.class_objects.get(&source) } else { None };
-                let (class, flag) = match class_object {
-                    Some(&class) => (class, STATIC),
-                    None => (record.class, 0),
-                };
-                let edges = graph.edges(source);
-                for (k, target) in edges.targets().enumerate() {
-                    if let Some(index) = slot(target) {
-                        let label = edges.coarse(k);
-                        while counts.len() <= index {
-                            counts.push(FastMap::default());
-                        }
-                        let label = if label & ARRAY_ELEMENT != 0 { ARRAY_ELEMENT } else { label | flag };
-                        *counts[index].entry((class, label)).or_default() += 1;
-                    }
-                }
-            }
-            counts
-        });
-        let slots = parts.iter().map(Vec::len).max().unwrap_or(0);
-        (0..slots)
-            .map(|index| {
-                let mut merged: FastMap<(u32, u32), u64> = FastMap::default();
-                for (key, count) in parts.iter().filter_map(|part| part.get(index)).flatten() {
-                    *merged.entry(*key).or_default() += count;
-                }
-                let mut referrers: Vec<Referrer> = merged
-                    .into_iter()
-                    .map(|((class, label), count)| Referrer { class, label, count })
-                    .collect();
-                referrers.sort_by(|a, b| {
-                    b.count.cmp(&a.count).then(a.class.cmp(&b.class)).then(a.label.cmp(&b.label))
-                });
-                referrers
-            })
-            .collect()
+    /// Who references each of these objects: the references from live ones by class and field.
+    pub fn referrers(&self, wanted: &[u32]) -> Vec<Vec<Referrer>> {
+        let mut slots: FastMap<u32, usize> = FastMap::default();
+        for (slot, &object) in wanted.iter().enumerate() {
+            slots.entry(object).or_insert(slot);
+        }
+        self.referrers_by(wanted, wanted.len(), |object| slots[&object])
     }
 
-    pub fn referrers_of(&self, object: u32) -> Vec<Referrer> {
-        self.referrers(|target| (target == object).then_some(0)).into_iter().next().unwrap_or_default()
+    /// Who references any of these objects.
+    pub fn referrers_of_any(&self, wanted: &[u32]) -> Vec<Referrer> {
+        self.referrers_by(wanted, 1, |_| 0).remove(0)
     }
 
-    /// The live objects that reference `object`, biggest retained first: `(source, label)`.
-    pub fn referrer_objects(&self, object: u32, limit: usize) -> Vec<(u32, u32)> {
-        let graph = self.graph;
-        let parts = parallel::ranges(self.dump.objects.len(), |lo, hi| {
-            (lo as u32..hi as u32)
-                .filter(|&source| self.reachable(source))
-                .filter_map(|source| graph.edges(source).label_of(object).map(|label| (source, label)))
-                .collect::<Vec<_>>()
-        });
-        let mut all = parts.concat();
-        all.sort_by(|a, b| self.retained(b.0).cmp(&self.retained(a.0)).then(a.0.cmp(&b.0)));
-        all.truncate(limit);
-        all
-    }
-
-    /// Walk up the dominator tree keeping the class that owns the most bytes per level.
-    /// Members dominated by their own class are skipped: "Object[] ← `ArrayList`", not "Node ← Node".
-    pub fn owners_of(&self, members: &[u32]) -> Vec<(u32, u64, u64)> {
-        let root = self.graph.root;
-        let same_class = |object: u32| {
-            let dominator = self.dominators.idom[object as usize];
-            dominator != root && self.class(dominator) == self.class(object)
+    /// The references to `wanted`, counted in a list for each slot.
+    fn referrers_by(
+        &self,
+        wanted: &[u32],
+        slots: usize,
+        slot: impl Fn(u32) -> usize + Sync,
+    ) -> Vec<Vec<Referrer>> {
+        let objects = &self.dump.objects;
+        let sought = Sought::new(wanted.iter().copied());
+        let count = |counts: &mut FastMap<(usize, u32, u32), u64>, source: u32, target, label| {
+            let block = &objects.blocks()[objects.block_of(source)];
+            let (class, flag) = self.source(source, block.shape(objects.shapes(), source - block.first));
+            let label = if label & ARRAY_ELEMENT != 0 { ARRAY_ELEMENT } else { label | flag };
+            *counts.entry((slot(target), class, label)).or_default() += 1;
         };
-        let mut current: Vec<u32> = parallel::ranges(members.len(), |lo, hi| {
-            members[lo..hi]
-                .iter()
-                .copied()
-                .filter(|&object| self.reachable(object) && !same_class(object))
-                .collect::<Vec<_>>()
-        })
-        .concat();
-        let mut out = Vec::new();
-        for _ in 0..6 {
-            // Bytes per owning class, `NONE` standing for the roots.
-            let parts = parallel::ranges(current.len(), |lo, hi| {
-                let mut bytes: FastMap<u32, u64> = FastMap::default();
-                for &object in &current[lo..hi] {
-                    let dominator = self.dominators.idom[object as usize];
-                    let class = if dominator == root { NONE } else { self.class(dominator) };
-                    *bytes.entry(class).or_default() += self.dominators.retained(object);
-                }
-                bytes
-            });
-            let mut bytes_of: FastMap<u32, u64> = FastMap::default();
-            for (class, bytes) in parts.into_iter().flatten() {
-                *bytes_of.entry(class).or_default() += bytes;
+        let blocks = sweep::blocks_with(objects, &sought);
+        let heap = (objects, &self.dominators);
+        let mut merged: FastMap<(usize, u32, u32), u64> = FastMap::default();
+        for part in sweep::each_reference(heap, &blocks, &sought, FastMap::default, count) {
+            for (key, count) in part {
+                *merged.entry(key).or_default() += count;
             }
-            let total = bytes_of.values().sum();
-            let Some((class, bytes)) = bytes_of.into_iter().max_by_key(|&(class, bytes)| (bytes, class))
-            else {
-                break;
-            };
-            out.push((class, bytes, total));
-            if class == NONE {
-                break;
-            }
-            let next = parallel::ranges(current.len(), |lo, hi| {
-                current[lo..hi]
-                    .iter()
-                    .map(|&object| self.dominators.idom[object as usize])
-                    .filter(|&dominator| dominator != root && self.class(dominator) == class)
-                    .collect::<Vec<_>>()
-            });
-            // Each dominator once; the order does not matter to the sums.
-            let mut listed = Bits::new(self.dump.objects.len());
-            current = next
-                .into_iter()
-                .flatten()
-                .filter(|&dominator| {
-                    !listed.get(dominator as usize) && {
-                        listed.set(dominator as usize);
-                        true
-                    }
-                })
-                .collect();
+        }
+        let mut out: Vec<Vec<Referrer>> = (0..slots).map(|_| Vec::new()).collect();
+        for ((slot, class, label), count) in merged {
+            out[slot].push(Referrer { class, label, count });
+        }
+        for referrers in &mut out {
+            Referrer::sort(referrers);
         }
         out
     }
 
+    /// The class a referrer with this shape counts as, and the flag its labels get: a class object counts as
+    /// the class it stands for.
+    fn source(&self, object: u32, shape: &Shape) -> (u32, u32) {
+        // Only a class object can be in the map; the rest skip the lookup.
+        let class = if shape.kind == Kind::Class { self.class_objects.get(&object) } else { None };
+        class.map_or((shape.class, 0), |&class| (class, STATIC))
+    }
+
+    pub fn referrers_of(&self, object: u32) -> Vec<Referrer> {
+        self.referrers_of_any(&[object])
+    }
+
+    /// The live objects that reference `object`, biggest retained first: `(source, label)`.
+    pub fn referrer_objects(&self, object: u32, limit: usize) -> Vec<(u32, u32)> {
+        let (objects, sought) = (&self.dump.objects, Sought::new([object]));
+        let blocks = sweep::blocks_with(objects, &sought);
+        let heap = (objects, &self.dominators);
+        let push = |sources: &mut Vec<(u32, u32)>, source, _, label| {
+            // The first edge of a source names it; later ones to the same object add nothing.
+            if sources.last().is_none_or(|&(last, _)| last != source) {
+                sources.push((source, label));
+            }
+        };
+        let mut all = sweep::each_reference(heap, &blocks, &sought, Vec::new, push).concat();
+        all.sort_by(|a, b| self.bigger(a.0, b.0));
+        all.truncate(limit);
+        all
+    }
+
     /// Root-to-object path with the label of the edge into each hop.
     pub fn root_path(&self, object: u32) -> Vec<(u32, Option<u32>)> {
-        self.labelled(&self.reachability.path(self.graph.root, object, &self.dominators.idom))
+        self.root_paths(object, 1).pop().unwrap_or_default()
     }
 
     /// Up to `limit` root paths arriving through different referrers.
     pub fn root_paths(&self, object: u32, limit: usize) -> Vec<Vec<(u32, Option<u32>)>> {
-        dom::paths(self.graph, self.dump, (&self.reachability, &self.dominators.idom), object, limit)
-            .into_iter()
-            .map(|path| self.labelled(&path))
-            .collect()
+        let heap = paths::Heap { objects: &self.dump.objects, graph: self.graph, tree: &self.dominators };
+        let (walk, known) = &mut *self.walk.lock().expect("no panic while walking");
+        // The report asks for a path when it plans what to read, and again when it prints it.
+        let paths = known.entry((object, limit)).or_insert_with(|| paths::paths(heap, walk, object, limit));
+        paths.iter().map(|path| self.labelled(path)).collect()
     }
 
     fn labelled(&self, path: &[u32]) -> Vec<(u32, Option<u32>)> {
         path.iter()
             .enumerate()
             .map(|(i, &object)| {
-                (object, if i == 0 { None } else { self.graph.label_of(path[i - 1], object) })
+                (object, if i == 0 { None } else { self.dump.objects.label_of(path[i - 1], object) })
             })
             .collect()
     }
@@ -513,9 +549,9 @@ impl<'a> Heap<'a> {
             LOADER => "<classloader>".to_string(),
             label if label & ARRAY_ELEMENT != 0 => "[]".to_string(),
             label => {
-                let name = &dump.names[label as usize];
+                let name = dump.names.get(label);
                 match from.and_then(|source| self.class_objects.get(&source)) {
-                    Some(&class) => format!("static {}.{name}", short(&dump.classes[class as usize].name)),
+                    Some(&class) => format!("static {}.{name}", short(dump.classes.name(class))),
                     None => format!(".{name}"),
                 }
             }
@@ -528,9 +564,9 @@ impl<'a> Heap<'a> {
         let record = dump.objects.get(object as usize);
         match self.class_objects.get(&object) {
             Some(&class) if record.kind == Kind::Class => {
-                format!("class {}", dump.classes[class as usize].name)
+                format!("class {}", dump.classes.name(class))
             }
-            _ => dump.classes[record.class as usize].name.clone(),
+            _ => dump.classes.name(record.class).to_string(),
         }
     }
 
@@ -588,8 +624,8 @@ impl<'a> Heap<'a> {
     /// Classes with instances whose name matches, excluded ones left out.
     pub fn classes_matching(&self, pattern: &Pattern) -> Vec<u32> {
         (0..self.dump.classes.len() as u32)
-            .filter(|&class| self.dump.classes[class as usize].instances > 0)
-            .filter(|&class| pattern.matches(&self.dump.classes[class as usize].name))
+            .filter(|&class| self.by_class[class as usize].0 > 0)
+            .filter(|&class| pattern.matches(self.dump.classes.name(class)))
             .collect()
     }
 
@@ -604,52 +640,23 @@ impl<'a> Heap<'a> {
         for (i, &class) in classes.iter().enumerate() {
             slot[class as usize] = i as u32;
         }
-        let parts = parallel::ranges(self.dump.objects.len(), |lo, hi| {
-            let mut out = vec![Vec::new(); classes.len()];
-            for object in (lo as u32..hi as u32).filter(|&object| self.reachable(object)) {
-                let index = slot[self.class(object) as usize];
-                if index != NONE {
-                    out[index as usize].push(object);
-                }
+        let wanted = |shape: &Shape| slot[shape.class as usize] != NONE;
+        let start = || vec![Vec::new(); classes.len()];
+        let parts = self.dump.objects.each_of(wanted, start, |members, _, object| {
+            if self.reachable(object) {
+                members[slot[self.class(object) as usize] as usize].push(object);
             }
-            out
         });
         (0..classes.len()).map(|i| parts.iter().flat_map(|part| part[i].iter().copied()).collect()).collect()
     }
 
     /// Every instance of a class, biggest retained first.
     pub fn instances_of(&self, class: u32) -> Vec<u32> {
-        let mut instances = parallel::ranges(self.dump.objects.len(), |lo, hi| {
-            (lo as u32..hi as u32).filter(|&object| self.class(object) == class).collect::<Vec<_>>()
-        })
-        .concat();
-        instances.sort_by(|&a, &b| self.retained(b).cmp(&self.retained(a)).then(a.cmp(&b)));
+        let wanted = |shape: &Shape| shape.class == class;
+        let mut instances =
+            self.dump.objects.each_of(wanted, Vec::new, |found, _, object| found.push(object)).concat();
+        self.sort_biggest(&mut instances);
         instances
-    }
-
-    /// The largest reachable instance of every class: `(retained, object)`.
-    pub fn biggest_per_class(&self) -> Vec<(u64, u32)> {
-        let n = self.dump.classes.len();
-        let parts = parallel::ranges(self.dump.objects.len(), |lo, hi| {
-            let mut best = vec![(0u64, NONE); n];
-            for object in lo as u32..hi as u32 {
-                let retained = self.dominators.retained(object);
-                let class = self.class(object) as usize;
-                if self.reachable(object) && retained > best[class].0 {
-                    best[class] = (retained, object);
-                }
-            }
-            best
-        });
-        let mut best = vec![(0u64, NONE); n];
-        for part in parts {
-            for (class, candidate) in part.into_iter().enumerate() {
-                if (candidate.0, Reverse(candidate.1)) > (best[class].0, Reverse(best[class].1)) {
-                    best[class] = candidate;
-                }
-            }
-        }
-        best
     }
 }
 
@@ -678,38 +685,50 @@ pub fn rows_of(by_class: impl IntoIterator<Item = (u32, (u64, u64))>) -> Vec<Cla
     rows
 }
 
-/// Instances and bytes per class over a set of objects, indexed by class so
-/// a walk over millions of objects never hashes.
-pub struct Tally {
-    instances: Vec<u64>,
-    shallow: Vec<u64>,
-    pub objects: u64,
+/// Objects reachable only once weak referents count.
+pub struct WeakSet {
+    /// In no particular order.
+    pub objects: Vec<u32>,
+    pub bytes: u64,
 }
 
-impl Tally {
-    pub fn new(classes: usize) -> Tally {
-        Tally { instances: vec![0; classes], shallow: vec![0; classes], objects: 0 }
+/// The weakly-held set reached through the weak edges `take` accepts: a search seeded by the weak edges that
+/// leave the strongly reachable set.
+fn weak_set(dump: &Dump, graph: &Graph, tree: &DominatorTree, take: impl Fn(u32) -> bool + Sync) -> WeakSet {
+    let objects = &dump.objects;
+    let mut seen = Bits::new(objects.len());
+    let (mut all, mut bytes) = (Vec::new(), 0);
+    {
+        let seen = seen.atomics();
+        let is_new = |object: u32| {
+            let (word, bit) = (&seen[object as usize / 64], 1 << (object % 64));
+            !tree.reached(objects, object) && word.fetch_or(bit, Relaxed) & bit == 0
+        };
+        let edges = graph.weak_edges();
+        let first = parallel::some(edges.len(), |lo, hi| {
+            let mut found = Vec::new();
+            for &(referrer, referent) in &edges[lo..hi] {
+                if tree.reached(objects, referrer) && take(referrer) && is_new(referent) {
+                    found.push(referent);
+                }
+            }
+            found
+        });
+        let mut level = first.concat();
+        while !level.is_empty() {
+            let parts = parallel::some(level.len(), |lo, hi| {
+                let (mut found, mut bytes) = (Vec::new(), 0);
+                for &object in &level[lo..hi] {
+                    bytes += u64::from(objects.shallow(object as usize));
+                    let strong = objects.edges(object).map(|(target, _)| target);
+                    found.extend(strong.chain(graph.weak_referents(object)).filter(|&target| is_new(target)));
+                }
+                (found, bytes)
+            });
+            all.extend(level);
+            bytes += parts.iter().map(|&(_, bytes)| bytes).sum::<u64>();
+            level = parts.into_iter().flat_map(|(found, _)| found).collect();
+        }
     }
-
-    pub fn add(&mut self, record: super::dump::Object) {
-        self.instances[record.class as usize] += 1;
-        self.shallow[record.class as usize] += u64::from(record.shallow);
-        self.objects += 1;
-    }
-
-    /// Two tallies over disjoint sets as one.
-    pub fn merge(mut self, other: Tally) -> Tally {
-        self.instances.iter_mut().zip(other.instances).for_each(|(a, b)| *a += b);
-        self.shallow.iter_mut().zip(other.shallow).for_each(|(a, b)| *a += b);
-        self.objects += other.objects;
-        self
-    }
-
-    /// Rows for the classes seen, biggest first, with the object count.
-    pub fn rows(self) -> (Vec<ClassRow>, u64) {
-        let seen = (0..self.instances.len() as u32)
-            .filter(|&class| self.instances[class as usize] > 0)
-            .map(|class| (class, (self.instances[class as usize], self.shallow[class as usize])));
-        (rows_of(seen), self.objects)
-    }
+    WeakSet { objects: all, bytes }
 }

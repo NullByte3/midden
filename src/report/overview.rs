@@ -37,7 +37,7 @@ impl Render<'_, '_> {
                 "{taken}{} classes | {} objects | {} references | {} threads | sizes: {} | analysed in {}",
                 commas(classes as u64),
                 commas(dump.objects.len() as u64),
-                commas(heap.graph.edge_count()),
+                commas(heap.graph.edge_count),
                 dump.threads.len(),
                 dump.sizing.label(),
                 fmt_duration(elapsed)
@@ -238,7 +238,7 @@ impl Render<'_, '_> {
                 );
             }
         }
-        let rest = heap.top_level().len().saturating_sub(plan.trees.len());
+        let rest = heap.top_level_count().saturating_sub(plan.trees.len());
         if rest > 0 {
             self.dim_line(out, &format!("+ {} more top-level objects", commas(rest as u64)));
         }
