@@ -715,11 +715,11 @@ impl Workspace {
     /// Number the trees of the forest by the places of their roots; how many there are.
     fn number_trees(&mut self) -> usize {
         // First the number of each root, then every object gets its root's.
-        let mut count = 0;
+        let mut count = 0u32;
         self.numbers.clear();
         self.numbers.extend(self.forest.up.iter().map(|&above| {
             count += u32::from(above == NO_PLACE);
-            count - 1
+            count.wrapping_sub(1)
         }));
         self.tree.clear();
         self.tree.extend(self.forest.root.iter().map(|&root| self.numbers[usize::from(root)] as u16));
@@ -840,7 +840,7 @@ impl Workspace {
     /// Finish the trees of `block`: hang the roots of other trees where they belong, and write down in `ups`
     /// where each object's dominator is. `hook` gets the roots that objects of this block dominate, each with
     /// its exact dominator and the classes from that up to the root of its own tree: tree, object, set. Roots
-    /// that a tree with one object dominates may be missing.
+    /// that the root object of a tree dominates may be missing.
     pub fn finish(
         &mut self,
         shapes: &Shapes,
@@ -965,6 +965,18 @@ impl Workspace {
         outcome.through.copy(outcome.block, &mut self.hooks.through);
         if self.hooks.through.is_empty() {
             return hooked;
+        }
+        // Those the root of their dominating tree leads to are its own, whatever else in it does. They may
+        // be missing.
+        let mut own: Vec<u32> = Vec::new();
+        self.hooks.through.retain(|&(tree, other)| {
+            let is_pair = other != NONE;
+            own.extend((!is_pair).then_some(tree));
+            is_pair
+        });
+        if !own.is_empty() {
+            own.sort_unstable();
+            hooked.retain(|(tree, _)| own.binary_search(tree).is_err());
         }
         // Roots others pass on to, or that pass on, are settled together.
         let mut index: FastMap<u32, u32> = FastMap::default();

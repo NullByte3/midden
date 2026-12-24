@@ -318,7 +318,16 @@ pub fn dominators(graph: &Graph, dump: &Dump, spare: &Spare) -> DominatorTree {
     // By block: the roots under one of its trees that others lead to, and those others.
     let through = Lists::new(blocks.len());
     let block_of = |tree: u32| roots.partition_point(|roots: &Roots| roots.first() <= tree) - 1;
-    let above = regions::solve(trees, &root_trees, &mut units, &through, block_of, spare);
+    let root_leads_to = |tree: u32| {
+        let at = block_of(tree);
+        let targets = objects.edges(blocks[at].first + roots[at].place(tree)).map(|(to, _)| to);
+        let number = |object: u32| {
+            let block = objects.block_of(object);
+            roots[block].number(object - blocks[block].first)
+        };
+        targets.filter_map(number).collect()
+    };
+    let above = regions::solve(trees, &root_trees, &mut units, &through, block_of, root_leads_to, spare);
     let units = units.pack();
 
     // Each block hangs the roots its objects dominate, given what it needs to know about its own.

@@ -12,13 +12,14 @@ use crate::store::{Bits, Column};
 
 /// Set on a tree's entry while its region is solved: the rest is its number there.
 const NUMBERED: u32 = 1 << 31;
-/// Set on what is above a tree that was peeled off, until the regions are solved.
+/// Set on what is above a tree that was peeled off, until the regions are solved, and on the tree a giant
+/// region was split under in the entries of those that one dominates.
 const SETTLED: u32 = NUMBERED;
 /// Trees the entries have room for.
 pub const MAX_TREES: usize = (NUMBERED - 2) as usize;
 
 /// A frontier this wide or wider is split over the workers.
-const PARALLEL_FRONTIER: usize = 1 << 12;
+const PARALLEL_FRONTIER: usize = if cfg!(test) { 2 } else { 1 << 12 };
 /// Frontier trees, or regions, a worker takes at a time.
 const BATCH: usize = 1 << 10;
 /// Trees in a row a worker compares at a time.
@@ -35,6 +36,11 @@ const GIANT_STEP: usize = if cfg!(test) { 1 } else { 1 << 10 };
 /// rounds leave out are found when their region is solved.
 const MAX_ROUNDS: usize = 12;
 const LATE_SHARE: usize = if cfg!(test) { 4 } else { 256 };
+/// Giant regions split at most, how many of those splits may leave most of it in one region, as a long list
+/// does every time, and the rounds for each to be sure that nothing outside leads into it.
+const MAX_SPLITS: usize = 32;
+const MAX_IN_VAIN: usize = 3;
+const MAX_CLOSING_ROUNDS: usize = 32;
 
 /// Entries per base of [`Starts`].
 const PER_BASE: usize = 64;
@@ -250,6 +256,8 @@ impl SharedUnits<'_> {
 }
 
 /// Two trees that the same one dominates: one, and another that leads to it.
+/// `NONE` for the other when the root object of the dominating tree leads there without going through
+/// another object of its tree.
 pub type Through = (u32, u32);
 
 /// Work that has nothing to do with the dominators, in steps for any worker.
@@ -267,14 +275,16 @@ enum Work {
 /// The dominating tree of every tree: the one an object of which dominates its root, [`ROOT`] for the roots
 /// alone, `NONE` when nothing reaches it. Sums `units` up along them, and lists in `through`, for the block
 /// of each dominating tree in `several`, which of the trees it dominates lead to each other: a tree with one
-/// object needs no telling which of its objects dominates them. The regions differ so much in
-/// size that workers are left without one: those do the `spare` work, which is a number of steps.
+/// object needs no telling which of its objects dominates them. `root_leads_to` tells which trees the root
+/// object of one references. The regions differ so much in size that workers are left without one: those do
+/// the `spare` work, which is a number of steps.
 pub fn solve(
     mut graph: Graph,
     roots: &[u32],
     units: &mut Units,
     through: &Lists<Through>,
     block_of: impl Fn(u32) -> usize + Sync,
+    root_leads_to: impl Fn(u32) -> Vec<u32>,
     spare: &Spare,
 ) -> Column<u32> {
     let trees = graph.starts.len() - 1;
@@ -286,6 +296,7 @@ pub fn solve(
         sure.set(root as usize);
         top[root as usize] = root;
     }
+    let mut split = Vec::new();
     {
         let walk = Walk {
             starts: &graph.starts,
@@ -295,19 +306,42 @@ pub fn solve(
             sure: sure.atomics(),
             shared: shared.atomics(),
         };
-        let levels = walk.reach(roots);
-        for round in 1..=MAX_ROUNDS {
-            walk.regroup();
-            let found = walk.compare();
-            if found == 0 || (round > 1 && found < trees / LATE_SHARE) {
-                break;
-            }
-        }
-        if largest(walk.top, GIANT_STEP).first().is_some_and(|&(trees, _)| trees >= GIANT) {
+        let levels = walk.reach(roots, NONE);
+        walk.settle();
+        if walk.giant().is_some() {
             walk.peel(&levels, &units.shared());
         }
+        // One object that all of a giant region hangs from hides how it falls apart below. Long lists do not
+        // fall apart, and have so little on each level that one worker is as fast as all.
+        let is_wide = levels.order.len() / levels.starts.len() >= PARALLEL_FRONTIER;
+        drop(levels);
+        let (mut before, mut in_vain) = (usize::MAX, 0);
+        for _ in 0..if is_wide { MAX_SPLITS } else { 0 } {
+            let Some((trees, head)) = walk.giant() else { break };
+            in_vain += usize::from(before / 2 < trees);
+            before = trees;
+            if in_vain > MAX_IN_VAIN || split.contains(&head) || !walk.close(head) {
+                break;
+            }
+            let several = graph.several.get(head as usize);
+            let seeds = if several { root_leads_to(head) } else { walk.list(head).collect() };
+            let straight: Vec<u32> = if several { walk.list(head).collect() } else { Vec::new() };
+            if !walk.split(head, seeds) {
+                break;
+            }
+            let mut through = through.sender();
+            let settled = |&tree: &u32| walk.top[tree as usize].load(Relaxed) != head;
+            for tree in straight.into_iter().filter(settled) {
+                through.send(block_of(head), (tree, NONE));
+            }
+            split.push(head);
+            walk.settle();
+        }
     }
-    drop((parent, shared));
+    drop(shared);
+    if split.is_empty() {
+        parent = Column::zeroed(0);
+    }
     graph.close_gaps();
     {
         let entries = top.atomics();
@@ -316,7 +350,12 @@ pub fn solve(
             .map(Work::Regions)
             .chain((0..spare.steps).map(Work::Spare))
             .collect();
-        let (graph, sure, units) = (&graph, &sure, units.shared());
+        let (graph, sure, units, split) = (&graph, &sure, units.shared(), &split);
+        // What dominates the head of a region, and any other tree in it that is led to from outside.
+        let above_head = |head: u32| match parent.get(head as usize) {
+            Some(&above) if above & SETTLED != 0 => above & !SETTLED,
+            _ => ROOT,
+        };
         parallel::items_with(
             &work,
             || (Solver::default(), through.sender()),
@@ -326,17 +365,27 @@ pub fn solve(
                     &Work::Spare(step) => return (spare.run)(step),
                 };
                 for &head in heads {
+                    let outside = above_head(head);
+                    // Others add to the head of what is left of a region that was split, which is not done yet.
+                    let is_split = split.contains(&head);
                     let mut region = Region { graph, entries, sure, head };
                     solver.solve(&mut region, std::iter::once(head));
                     if solver.len() == 1 {
-                        entries[head as usize].store(ROOT, Relaxed);
+                        entries[head as usize].store(outside, Relaxed);
+                        if outside != ROOT && !is_split {
+                            units.add(outside, units.get(head));
+                        }
                         continue;
                     }
                     let order = &solver.order;
                     for vertex in (1..order.len()).rev() {
                         let above = solver.dom[vertex] as usize;
-                        if above != 0 {
+                        if above != 0 && !is_split {
                             units.pass_up(order[vertex], order[above]);
+                        } else if above != 0 {
+                            units.add(order[above], units.get(order[vertex]));
+                        } else if outside != ROOT && !is_split {
+                            units.add(outside, units.get(order[vertex]));
                         }
                     }
                     let mut found = Vec::new();
@@ -349,7 +398,7 @@ pub fn solve(
                     }
                     for vertex in 1..order.len() {
                         let above = match solver.dom[vertex] {
-                            0 => ROOT,
+                            0 => outside,
                             above => order[above as usize],
                         };
                         entries[order[vertex] as usize].store(above, Relaxed);
@@ -357,6 +406,9 @@ pub fn solve(
                 }
             },
         );
+        for &head in split.iter().rev().filter(|&&head| above_head(head) != ROOT) {
+            units.add(above_head(head), units.get(head));
+        }
     }
     parallel::chunks(&mut top, |_, part| {
         for above in part.iter_mut().filter(|above| **above < ROOT) {
@@ -497,8 +549,63 @@ impl Walk<'_> {
         values
     }
 
-    /// Reach every tree from the roots, breadth first, each under the root it was first reached from.
-    fn reach(&self, roots: &[u32]) -> Levels {
+    /// What a tree references that is not the head of a region.
+    fn list(&self, tree: u32) -> impl Iterator<Item = u32> + '_ {
+        let list = &self.edges[self.starts.get(tree as usize)..self.starts.get(tree as usize + 1)];
+        // A long list is cut short in each of its stretches.
+        let stretches = list.chunks(LONG_LIST);
+        stretches.flat_map(|some| some.iter().map(|edge| edge.load(Relaxed)).take_while(|&edge| edge != NONE))
+    }
+
+    /// The biggest region when that is a giant: about how many trees it has, and its head.
+    fn giant(&self) -> Option<(usize, u32)> {
+        largest(self.top, GIANT_STEP).first().copied().filter(|&(trees, _)| trees >= GIANT)
+    }
+
+    /// A few rounds, as long as they find much.
+    fn settle(&self) {
+        for round in 1..=MAX_ROUNDS {
+            self.regroup();
+            let (found, _) = self.compare(NONE);
+            if found == 0 || (round > 1 && found < self.top.len() / LATE_SHARE) {
+                break;
+            }
+        }
+    }
+
+    /// Go on with the rounds until nothing outside the region of `head` leads into it but to `head`; whether
+    /// it came to that.
+    fn close(&self, head: u32) -> bool {
+        (0..MAX_CLOSING_ROUNDS).any(|_| {
+            self.regroup();
+            self.compare(head).1 == 0
+        })
+    }
+
+    /// Split the region of `head`: what is reached from `seeds`, trees its root object leads to, gets regions
+    /// of its own, for the rounds to go on with. Nothing outside the region leads into it, so `head`
+    /// dominates what two of those lead to. The rest of the region is only reached through other objects of
+    /// `head`. False when there is nothing to start from.
+    fn split(&self, head: u32, mut seeds: Vec<u32>) -> bool {
+        seeds.retain(|&seed| seed != head && self.top[seed as usize].load(Relaxed) == head);
+        seeds.sort_unstable();
+        seeds.dedup();
+        for &seed in &seeds {
+            self.top[seed as usize].store(seed, Relaxed);
+            set(self.sure, seed);
+        }
+        let Levels { order, .. } = self.reach(&seeds, head);
+        parallel::ranges(order.len(), |lo, hi| {
+            for &tree in order[lo..hi].iter().filter(|&&tree| has(self.sure, tree)) {
+                self.parent[tree as usize].store(SETTLED | head, Relaxed);
+            }
+        });
+        !seeds.is_empty()
+    }
+
+    /// Reach every tree that has `free` for its region from the roots, breadth first, each under the root it
+    /// was first reached from.
+    fn reach(&self, roots: &[u32], free: u32) -> Levels {
         let (mut order, mut starts) = (Column::zeroed(self.top.len()), vec![0]);
         order[..roots.len()].copy_from_slice(roots);
         let mut end = roots.len();
@@ -518,13 +625,13 @@ impl Walk<'_> {
                         if seen == target {
                             return false;
                         }
-                        if seen == NONE && entry.compare_exchange(NONE, group, Relaxed, Relaxed).is_ok() {
+                        if seen == free && entry.compare_exchange(free, group, Relaxed, Relaxed).is_ok() {
                             self.parent[target as usize].store(tree, Relaxed);
                             next.push(target);
                             return true;
                         }
                         set(self.shared, target);
-                        if seen != NONE && seen != group {
+                        if seen != free && seen != group {
                             set(self.sure, target);
                         }
                         true
@@ -582,7 +689,7 @@ impl Walk<'_> {
         parallel::ranges(self.top.len(), |lo, hi| {
             for tree in lo as u32..hi as u32 {
                 let entry = &self.top[tree as usize];
-                if entry.load(Relaxed) != NONE {
+                if entry.load(Relaxed) < SETTLED {
                     let above =
                         if has(self.sure, tree) { tree } else { self.parent[tree as usize].load(Relaxed) };
                     entry.store(above, Relaxed);
@@ -592,7 +699,7 @@ impl Walk<'_> {
         parallel::ranges(self.top.len(), |lo, hi| {
             for tree in lo as u32..hi as u32 {
                 let mut head = self.top[tree as usize].load(Relaxed);
-                if head == NONE {
+                if head >= SETTLED {
                     continue;
                 }
                 loop {
@@ -611,26 +718,31 @@ impl Walk<'_> {
         });
     }
 
-    /// Compare both ends of every reference; how many trees turn out to be sure. Drops references to the head
-    /// of a region: nothing more is to be learnt from them.
-    fn compare(&self) -> usize {
+    /// Compare both ends of every reference; how many trees turn out to be sure, and how many of those were in
+    /// the region of `head`. Drops references to the head of a region: nothing more is to be learnt from them.
+    fn compare(&self, head: u32) -> (usize, usize) {
         let found = self.each_list(
             (self.top.len(), STRETCH),
             |tree| tree as u32,
-            || 0,
+            || (0, 0),
             |tree| {
                 let group = self.top[tree as usize].load(Relaxed);
-                move |found: &mut usize, target| {
+                move |found: &mut (usize, usize), target| {
                     let seen = self.top[target as usize].load(Relaxed);
-                    if group != NONE && seen != group && seen != target {
-                        *found += usize::from(set(self.sure, target));
+                    if group != NONE && seen != group && seen != target && set(self.sure, target) {
+                        *found = (found.0 + 1, found.1 + usize::from(seen == head));
+                        // What dominates the head of its region dominates it too.
+                        let above = self.parent[seen as usize].load(Relaxed);
+                        if above & SETTLED != 0 {
+                            self.parent[target as usize].store(above, Relaxed);
+                        }
                     }
                     seen != target
                 }
             },
             |_, _, _| (),
         );
-        found.into_iter().sum()
+        found.into_iter().fold((0, 0), |all, some| (all.0 + some.0, all.1 + some.1))
     }
 }
 
