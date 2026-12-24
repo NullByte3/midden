@@ -52,13 +52,12 @@ impl Heap<'_> {
         let dump = self.dump;
         let Some(bits_class) = dump.class_named("java.nio.Bits") else { return Vec::new() };
         let wanted = ["reservedmemory", "totalcapacity", "count", "maxmemory"];
-        dump.classes[bits_class as usize]
-            .statics
-            .iter()
+        let statics = dump.classes.statics(bits_class).iter();
+        statics
             .filter(|field| {
-                wanted.contains(&dump.names[field.name as usize].replace('_', "").to_lowercase().as_str())
+                wanted.contains(&dump.names.get(field.name).replace('_', "").to_lowercase().as_str())
             })
-            .map(|field| (dump.names[field.name as usize].clone(), field.value))
+            .map(|field| (dump.names.get(field.name).to_string(), field.value()))
             .collect()
     }
 
@@ -80,7 +79,8 @@ impl Heap<'_> {
             }
             out.buffers.push(Buffer { object: buffer, capacity, mapped });
         }
-        out.buffers.sort_by(|a, b| b.capacity.cmp(&a.capacity).then(a.object.cmp(&b.object)));
+        let order = |a: &Buffer, b: &Buffer| dump.objects.order(a.object, b.object);
+        out.buffers.sort_by(|a, b| b.capacity.cmp(&a.capacity).then_with(|| order(a, b)));
         for (name, value) in self.bits_statics() {
             let counter = match value {
                 Value::Long(long) => Some(long as u64),
@@ -92,13 +92,8 @@ impl Heap<'_> {
                 out.bits.push((name, counter));
             }
         }
-        let mut owners: Vec<u32> = out.buffers.iter().map(|buffer| buffer.object).collect();
-        owners.sort_unstable();
-        out.held_by = self
-            .referrers(|target| owners.binary_search(&target).ok().map(|_| 0))
-            .into_iter()
-            .next()
-            .unwrap_or_default();
+        let owners: Vec<u32> = out.buffers.iter().map(|buffer| buffer.object).collect();
+        out.held_by = self.referrers_of_any(&owners);
         out
     }
 

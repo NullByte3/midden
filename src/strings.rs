@@ -1,42 +1,41 @@
 //! Strings as text: which array backs a `java.lang.String`, decoding it from
 //! fetched bytes, previews safe for a terminal line, and `--find` needles.
 
+use super::blocks::Shape;
 use super::detail::{Fetched, RawRecord};
-use super::dump::{Dump, Kind, NONE};
-use super::graph::Graph;
+use super::dump::{Dump, Kind};
 use super::hprof::Ty;
-use super::parallel;
 
-pub fn string_array(dump: &Dump, graph: &Graph, string: u32) -> Option<u32> {
-    let array = graph.field(string, dump.value_label)?;
+pub fn string_array(dump: &Dump, string: u32) -> Option<u32> {
+    let array = dump.objects.field(string, dump.value_label)?;
     (dump.objects.kind(array as usize) == Kind::PrimitiveArray).then_some(array)
 }
 
-/// Every String with its backing array.
-pub fn strings(dump: &Dump, graph: &Graph) -> Vec<(u32, u32)> {
-    if dump.string_class == NONE {
-        return Vec::new();
+/// Every String with its backing array, by id.
+pub fn strings(dump: &Dump) -> Vec<(u32, u32)> {
+    let is_string = |shape: &Shape| shape.class == dump.string_class;
+    let parts = dump.objects.each_of(is_string, Vec::new, |strings, _, string| {
+        strings.extend(string_array(dump, string).map(|array| (string, array)));
+    });
+    let mut strings = parts.concat();
+    // Already so where the file has the objects by id.
+    if strings.last().is_some_and(|&(string, _)| !dump.objects.is_ordered(string)) {
+        strings.sort_by(|a, b| dump.objects.order(a.0, b.0));
     }
-    parallel::ranges(dump.objects.len(), |lo, hi| {
-        (lo as u32..hi as u32)
-            .filter(|&object| dump.objects.class(object as usize) == dump.string_class)
-            .filter_map(|string| string_array(dump, graph, string).map(|array| (string, array)))
-            .collect::<Vec<_>>()
-    })
-    .concat()
+    strings
 }
 
 /// The ids to fetch so String `string` can be shown.
-pub fn string_ids(dump: &Dump, graph: &Graph, string: u32, want: &mut Vec<u64>) {
+pub fn string_ids(dump: &Dump, string: u32, want: &mut Vec<u64>) {
     want.push(dump.objects.id(string as usize));
-    if let Some(array) = string_array(dump, graph, string) {
+    if let Some(array) = string_array(dump, string) {
         want.push(dump.objects.id(array as usize));
     }
 }
 
 /// Decode a String: JDK 9+ has a `byte[]` and a `coder` (0 latin-1, 1 utf-16), older JDKs a `char[]`.
-pub fn string_text(dump: &Dump, graph: &Graph, fetched: &Fetched, string: u32) -> Option<String> {
-    let backing = string_array(dump, graph, string)?;
+pub fn string_text(dump: &Dump, fetched: &Fetched, string: u32) -> Option<String> {
+    let backing = string_array(dump, string)?;
     let array = fetched.raw.get(&dump.objects.id(backing as usize))?;
     let coder = fetched.raw.get(&dump.objects.id(string as usize)).and_then(|raw| {
         let (offset, _) = dump

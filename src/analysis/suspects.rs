@@ -1,10 +1,10 @@
 //! Leak suspects: an object retaining a large share of the heap, followed down the dominator tree
 //! to where the memory accumulates, or a class whose instances add up to one.
 
-use super::{ClassRow, Heap, Referrer, Tally};
+use super::survey::{ByOwner, Owners};
+use super::{ClassRow, Heap, Referrer, rows_of};
 use crate::dump::{FastMap, NONE};
 use crate::graph::ARRAY_ELEMENT;
-use crate::parallel;
 
 /// Dominator tree steps `descend` takes at most, so a corrupt tree cannot loop.
 const MAX_DESCENT: usize = 10_000_000;
@@ -33,8 +33,8 @@ pub struct ClassSuspect {
     pub row: ClassRow,
     pub biggest: u32,
     pub referrers: Vec<Referrer>,
-    /// Dominator classes up from the instances: `(class or NONE, bytes, bytes considered)`.
-    pub owners: Vec<(u32, u64, u64)>,
+    /// The dominator classes up from the instances.
+    pub owners: Owners,
 }
 
 pub enum Suspect {
@@ -59,11 +59,7 @@ impl Heap<'_> {
         let mut hops = vec![Hop { object: top, label: None, chain: 1, end: top }];
         let mut current = top;
         for _ in 0..MAX_DESCENT {
-            let Some(child) = self.dominators.biggest_child(current) else { break };
-            if self.dominators.retained(child) * 4 < self.dominators.retained(current) * 3 {
-                break;
-            }
-            let label = self.graph.label_of(current, child);
+            let Some((child, label)) = self.heavy_child(current) else { break };
             let folds = hops.len() >= 2;
             let last = hops.last_mut().expect("never empty");
             let is_field = label.is_some_and(|label| label & ARRAY_ELEMENT == 0);
@@ -78,14 +74,35 @@ impl Heap<'_> {
         hops
     }
 
+    /// The child that holds at least three quarters of what `object` does, and the label of the first reference
+    /// to it.
+    fn heavy_child(&self, object: u32) -> Option<(u32, Option<u32>)> {
+        let least = self.retained(object).saturating_mul(3);
+        let is_heavy = |child: u32| self.dominator(child) == object && self.retained(child) * 4 >= least;
+        // Mostly the object references it itself, like the next node of a list: no need to look at all children.
+        if let Some((child, label)) = self.dump.objects.edges(object).find(|&(to, _)| is_heavy(to)) {
+            return Some((child, Some(label)));
+        }
+        let (child, bytes) = self.biggest_child(object)?;
+        (bytes * 4 >= least).then(|| (child, self.dump.objects.label_of(object, child)))
+    }
+
     /// Objects and classes holding at least `min_percent` percent of the live heap, biggest first. A class
-    /// mostly inside another suspect is the same leak one level down and is left out.
-    pub fn suspects(&self, min_percent: f64, histogram: &[ClassRow]) -> Vec<Suspect> {
+    /// mostly inside another suspect is the same leak one level down and is left out. `settled` gets the
+    /// objects they stand for, as [`Suspect::object`], as soon as those are settled.
+    pub fn suspects(
+        &self,
+        min_percent: f64,
+        histogram: &[ClassRow],
+        settled: impl FnOnce(Vec<u32>),
+    ) -> Vec<Suspect> {
         let floor = ((self.live as f64 * min_percent / 100.0) as u64).max(1);
         let mut out = Vec::new();
         let mut inside: FastMap<u32, u64> = FastMap::default();
-        for &object in self.top_level() {
-            if self.dominators.retained(object) < floor {
+        // More than fit in the heap at the floor there cannot be.
+        let most = usize::try_from(self.live / floor).unwrap_or(usize::MAX);
+        for &object in self.top_level(most) {
+            if self.retained(object) < floor {
                 break;
             }
             if self.excluded(self.class(object)) {
@@ -98,7 +115,7 @@ impl Heap<'_> {
             }
             out.push(Suspect::Object(ObjectSuspect { hops, keeps, kept_objects }));
         }
-        let biggest = self.biggest_per_class();
+        let biggest = &self.biggest;
         let rows: Vec<ClassRow> = histogram
             .iter()
             .filter(|row| {
@@ -108,45 +125,31 @@ impl Heap<'_> {
             .copied()
             .collect();
         let classes: Vec<u32> = rows.iter().map(|row| row.class).collect();
-        let members = self.members_of(&classes);
-        // Only members are counted: a bit per object keeps most edges off the object table.
-        let mut slot = vec![NONE; self.dump.classes.len()];
-        let mut bits = vec![0u64; self.dump.objects.len().div_ceil(u64::BITS as usize)];
-        for (i, (&class, class_members)) in classes.iter().zip(&members).enumerate() {
-            slot[class as usize] = i as u32;
-            for &member in class_members {
-                bits[member as usize / u64::BITS as usize] |= 1 << (member % u64::BITS);
-            }
-        }
-        let is_member =
-            |object: u32| bits[object as usize / u64::BITS as usize] >> (object % u64::BITS) & 1 != 0;
-        let mut referrers =
-            self.referrers(|target| is_member(target).then(|| slot[self.class(target) as usize] as usize));
+        let dominators = self.dominators_of_classes(&classes);
         let mut covered = vec![false; self.dump.classes.len()];
-        for (i, (&row, class_members)) in rows.iter().zip(&members).enumerate() {
-            let owned: usize = parallel::ranges(class_members.len(), |lo, hi| {
-                class_members[lo..hi]
-                    .iter()
-                    .filter(|&&member| {
-                        let dominator = self.dominators.idom[member as usize];
-                        dominator != self.graph.root && covered[self.class(dominator) as usize]
-                    })
-                    .count()
-            })
+        let found: Vec<(ClassRow, ByOwner)> = rows
             .into_iter()
-            .sum();
-            let seen = owned as u64 + inside.get(&row.class).copied().unwrap_or(0);
-            covered[row.class as usize] = true;
-            if seen * 2 >= row.instances {
-                continue;
-            }
-            out.push(Suspect::Class(ClassSuspect {
-                row,
-                biggest: biggest[row.class as usize].1,
-                referrers: std::mem::take(&mut referrers[i]),
-                owners: self.owners_of(class_members),
-            }));
-        }
+            .zip(dominators)
+            .filter(|(row, dominators)| {
+                let by = dominators.iter().filter(|&(&above, _)| above != NONE && covered[above as usize]);
+                let owned: u64 = by.map(|(_, &(count, _))| count).sum();
+                covered[row.class as usize] = true;
+                (owned + inside.get(&row.class).copied().unwrap_or(0)) * 2 < row.instances
+            })
+            .collect();
+        let of_classes = found.iter().map(|(row, _)| biggest[row.class as usize].1);
+        settled(out.iter().map(Suspect::object).chain(of_classes).collect());
+        let classes: Vec<u32> = found.iter().map(|(row, _)| row.class).collect();
+        let owners = {
+            let found: Vec<_> = found.iter().map(|(row, dominators)| (row.class, dominators)).collect();
+            self.owners_of(&found)
+        };
+        let referrers = self.referrers_of_classes(&classes);
+        let found = found.into_iter().zip(referrers).zip(owners);
+        out.extend(found.map(|(((row, _), referrers), owners)| {
+            let biggest = biggest[row.class as usize].1;
+            Suspect::Class(ClassSuspect { row, biggest, referrers, owners })
+        }));
         out.sort_by_key(|suspect| std::cmp::Reverse(self.suspect_retained(suspect)));
         out
     }
@@ -159,31 +162,10 @@ impl Heap<'_> {
         }
     }
 
-    /// What a class's instances keep alive, from the instances no other instance of it dominates.
+    /// What a class's instances keep alive: everything one of them dominates, themselves included.
     pub fn keeps_of_class(&self, class: u32) -> (Vec<ClassRow>, u64) {
-        let (dump, tree) = (self.dump, &self.dominators);
-        // Each worker scans a range of the preorder, inside an instance's
-        // subtree until `until`, starting from the topmost instance above.
-        let parts = parallel::ranges(tree.preorder.len(), |lo, hi| {
-            let mut tally = Tally::new(dump.classes.len());
-            let mut until = 0;
-            let mut ancestor = tree.preorder.get(lo).map_or(NONE, |&object| tree.idom[object as usize]);
-            while ancestor != NONE && ancestor != self.graph.root {
-                if self.class(ancestor) == class {
-                    until = tree.subtree_end[tree.preorder_index[ancestor as usize] as usize];
-                }
-                ancestor = tree.idom[ancestor as usize];
-            }
-            for (pos, &object) in (lo as u32..).zip(&tree.preorder[lo..hi]) {
-                if pos >= until && self.class(object) == class {
-                    until = tree.subtree_end[pos as usize];
-                }
-                if pos < until {
-                    tally.add(dump.objects.get(object as usize));
-                }
-            }
-            tally
-        });
-        parts.into_iter().reduce(Tally::merge).expect("one part at least").rows()
+        let by_class = self.dominators.tally_kept(&self.dump.objects, class);
+        let count = by_class.values().map(|&(count, _)| count).sum();
+        (rows_of(by_class), count)
     }
 }

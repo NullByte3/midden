@@ -1,18 +1,23 @@
-//! The indexed dump: classes with their layouts, the object table, roots,
+//! The indexed dump: classes with their layouts, the objects, roots,
 //! threads and stacks. Built by `index.rs`, read by everything after.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::io;
+use std::ops::Range;
+use std::sync::OnceLock;
 
+use super::boxed::Tally;
+use super::cache::{Reader, Writer};
+use super::classes::{Class, Classes, Names, Static};
 use super::hash::GOLDEN_RATIO;
 use super::hprof::{Frame, Header, Piece, Root, Ty, Value};
+use super::objects::Objects;
+use super::parallel;
 use super::sizes::Sizing;
-use super::store::{BLOCK, Blocked, Column, Ranked};
 
 pub const NONE: u32 = u32::MAX;
-
-/// Superclass walks stop at this depth, so a cycle in a corrupt dump cannot loop.
-pub const MAX_CLASS_DEPTH: usize = 64;
 
 /// Multiply-fold hash for id-keyed maps: ids are addresses, `SipHash` is waste.
 #[derive(Default, Clone, Copy)]
@@ -27,8 +32,10 @@ impl Hasher for FastHash {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.write_u64(u64::from(byte));
+        for eight in bytes.chunks(8) {
+            let mut value = [0; 8];
+            value[..eight.len()].copy_from_slice(eight);
+            self.write_u64(u64::from_le_bytes(value));
         }
     }
 
@@ -44,36 +51,90 @@ impl Hasher for FastHash {
 
 pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHash>>;
 
-/// Symbol texts back to back in one string, found by id: no allocation per symbol.
+/// Symbol texts in one piece, found by id: no allocation per symbol. They come long before the first is asked
+/// for, so the index is only made then, with room for all of them.
 #[derive(Default)]
 pub struct Symbols {
-    text: String,
-    spans: FastMap<u64, (usize, usize)>,
+    text: Vec<u8>,
+    /// Ids, and where the text of each starts and how long it is.
+    places: Vec<(u64, u64, u32)>,
+    /// Their positions in `places`, in as many maps as there were workers to make them.
+    index: OnceLock<Vec<FastMap<u64, u32>>>,
+}
+
+/// Which of `count` maps has an id.
+#[inline]
+fn map_of(id: u64, count: usize) -> usize {
+    ((id.wrapping_mul(GOLDEN_RATIO) >> 32) as usize * count) >> 32
 }
 
 impl Symbols {
     pub fn insert(&mut self, id: u64, text: &[u8]) {
-        let start = self.text.len();
-        self.text.push_str(&String::from_utf8_lossy(text));
-        self.spans.insert(id, (start, self.text.len()));
+        self.place(id, self.text.len() as u64, text.len() as u32);
+        self.text.extend_from_slice(text);
     }
 
-    pub fn get(&self, id: u64) -> Option<&str> {
-        self.spans.get(&id).map(|&(start, end)| &self.text[start..end])
+    /// Bring the text that symbols were placed in.
+    pub fn set_text(&mut self, text: Vec<u8>) {
+        self.text = text;
+    }
+
+    /// Add a symbol by where it is in the text, which comes later: see [`Symbols::set_text`].
+    pub fn place(&mut self, id: u64, start: u64, len: u32) {
+        self.places.push((id, start, len));
+        self.index.take();
+    }
+
+    /// The text of a symbol; the last one the file has for an id counts.
+    pub fn get(&self, id: u64) -> Option<Cow<'_, str>> {
+        let maps = self.index();
+        maps[map_of(id, maps.len())].get(&id).map(|&at| self.text_at(at as usize))
+    }
+
+    /// What finds a symbol by its id. It is made on the workers, so before any of them asks for a symbol:
+    /// one that waited for it could not help to make it.
+    pub fn index(&self) -> &[FastMap<u64, u32>] {
+        self.index.get_or_init(|| {
+            let maps: Vec<usize> = (0..parallel::threads()).collect();
+            parallel::items(&maps, |&map| {
+                let mine = (0u32..).zip(&self.places).filter(|&(_, &(id, ..))| map_of(id, maps.len()) == map);
+                let room = self.places.len() / maps.len();
+                let mut index = FastMap::with_capacity_and_hasher(room, BuildHasherDefault::default());
+                index.extend(mine.map(|(at, &(id, ..))| (id, at)));
+                index
+            })
+        })
+    }
+
+    fn text_at(&self, at: usize) -> Cow<'_, str> {
+        let (_, start, len) = self.places[at];
+        String::from_utf8_lossy(&self.text[start as usize..][..len as usize])
     }
 
     pub fn len(&self) -> usize {
-        self.spans.len()
+        self.places.len()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (u64, &str)> {
-        self.spans.iter().map(|(&id, &(start, end))| (id, &self.text[start..end]))
+    pub fn iter(&self) -> impl Iterator<Item = (u64, Cow<'_, str>)> {
+        self.places.iter().enumerate().map(|(at, &(id, ..))| (id, self.text_at(at)))
     }
 
-    /// Only the symbols `keep` names, in a fresh string.
+    pub fn write(&self, out: &mut Writer) -> io::Result<()> {
+        out.list(&self.text)?;
+        out.rows(self.places.iter().map(|&(id, start, len)| [id, start, u64::from(len)]))
+    }
+
+    pub fn read(input: &mut Reader) -> io::Result<Symbols> {
+        let text = input.list()?;
+        let places = input.rows()?.into_iter().map(|[id, start, len]| (id, start, len as u32)).collect();
+        Ok(Symbols { text, places, index: OnceLock::new() })
+    }
+
+    /// Only the symbols `keep` names, each once.
     pub fn only(&self, keep: impl IntoIterator<Item = u64>) -> Symbols {
         let mut kept = Symbols::default();
-        for id in keep {
+        let mut seen = HashSet::new();
+        for id in keep.into_iter().filter(|&id| seen.insert(id)) {
             if let Some(text) = self.get(id) {
                 kept.insert(id, text.as_bytes());
             }
@@ -82,7 +143,7 @@ impl Symbols {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Kind {
     Instance,
@@ -95,362 +156,112 @@ impl Kind {
     pub const ALL: [Kind; 4] = [Kind::Instance, Kind::ObjectArray, Kind::PrimitiveArray, Kind::Class];
 }
 
-/// One heap object, but for its id, which takes a lookup of its own. `len` is the elements of an array,
-/// zero for anything else.
-#[derive(Clone, Copy, Debug)]
-pub struct Object {
-    pub class: u32,
-    pub len: u32,
-    pub shallow: u32,
-    pub kind: Kind,
+/// Hashes of primitive arrays, of one block after another.
+#[derive(Clone, Default)]
+pub struct HashList {
+    /// The places of the arrays in their blocks, ascending in each.
+    pub places: Vec<u16>,
+    /// The grouping hash of each.
+    pub contents: Vec<u64>,
+    /// When a baseline is to show it, the String hash of each byte and char array, zero for one not taken.
+    /// Else empty.
+    pub strings: Vec<u64>,
 }
 
-/// Class index and kind in one word: the kind in the low bits.
-pub const KIND_BITS: u32 = 2;
-/// Classes the packed word leaves room for.
-pub const MAX_CLASSES: usize = 1 << (u32::BITS - KIND_BITS);
-
-/// Object ids, ascending: 8-byte steps above the first (the lowest), blocked, while every id has one in
-/// four bytes; else whole.
-pub enum TableIds {
-    Steps(u64, Blocked),
-    Wide(Column<u64>),
-}
-
-impl TableIds {
-    pub fn steps(base: u64, steps: &[u32]) -> TableIds {
-        TableIds::Steps(base, Blocked::new(steps.len(), |object| u64::from(steps[object])))
-    }
-}
-
-/// How a shape word splits: the kind in the low bits, `class_bits` of class, then the length.
-#[derive(Clone, Copy)]
-pub struct Packing {
-    class_mask: u32,
-    len_shift: u32,
-    /// All ones in the length bits: the length is in the long list.
-    marker: u32,
-}
-
-impl Packing {
-    /// Room for classes `0..classes`.
-    pub fn new(classes: usize) -> Packing {
-        let class_bits = usize::BITS - classes.saturating_sub(1).leading_zeros();
-        let len_shift = KIND_BITS + class_bits;
-        Packing {
-            class_mask: ((1u64 << class_bits) - 1) as u32,
-            len_shift,
-            marker: u32::MAX.checked_shr(len_shift).unwrap_or(0),
-        }
-    }
-
-    /// One object's word, and its length again when that goes in the long list.
-    pub fn pack(self, class: u32, kind: Kind, len: u32) -> (u32, Option<u32>) {
-        let inline = len.min(self.marker).checked_shl(self.len_shift).unwrap_or(0);
-        (inline | class << KIND_BITS | kind as u32, (len >= self.marker && len != 0).then_some(len))
-    }
-}
-
-/// Class, kind and length of each object in one word. The length is an array's elements or a class
-/// object's shallow size; an instance's size comes from its class. A length too long for its bits is
-/// kept in `long`, by object.
-pub struct Shapes {
-    words: Column<u32>,
-    packing: Packing,
-    long: Vec<(u32, u32)>,
-}
-
-impl Shapes {
-    pub fn new(words: Column<u32>, packing: Packing, long: Vec<(u32, u32)>) -> Shapes {
-        Shapes { words, packing, long }
-    }
-
-    pub fn words(&self) -> &[u32] {
-        &self.words
-    }
-
-    pub fn long(&self) -> &[(u32, u32)] {
-        &self.long
-    }
-
-    fn class(&self, word: u32) -> u32 {
-        (word >> KIND_BITS) & self.packing.class_mask
-    }
-
-    fn kind(word: u32) -> Kind {
-        Kind::ALL[(word & ((1 << KIND_BITS) - 1)) as usize]
-    }
-
-    fn len(&self, object: usize, word: u32) -> u32 {
-        let inline = word.checked_shr(self.packing.len_shift).unwrap_or(0);
-        if inline != self.packing.marker {
-            return inline;
-        }
-        let found = self.long.binary_search_by_key(&(object as u32), |&(object, _)| object);
-        found.map_or(0, |at| self.long[at].1)
-    }
-}
-
-/// The object table, sorted by id, as columns: ids, and the shape words. Shallow sizes are worked out on
-/// read from the class and length.
-pub struct ObjectTable {
-    ids: TableIds,
-    lookup: Buckets,
-    shapes: Shapes,
-    /// Per class: an instance's shallow size, and an array element's footprint.
-    instance_shallow: Vec<u32>,
-    element_size: Vec<u32>,
-    sizing: Sizing,
-}
-
-impl ObjectTable {
-    /// An empty table for these classes and sizes.
-    fn new(classes: &[Class], sizing: Sizing) -> ObjectTable {
-        ObjectTable {
-            ids: TableIds::Wide(Column::with_capacity(0)),
-            lookup: Buckets::empty(),
-            shapes: Shapes::new(Column::with_capacity(0), Packing::new(classes.len()), Vec::new()),
-            instance_shallow: classes.iter().map(|class| class.shallow).collect(),
-            element_size: classes
-                .iter()
-                .map(|class| class.element_type.map_or(1, |ty| sizing.field_size(ty)))
-                .collect(),
-            sizing,
-        }
-    }
-
-    /// A table from merged columns.
-    pub fn from_steps(classes: &[Class], sizing: Sizing, ids: TableIds, shapes: Shapes) -> ObjectTable {
-        let mut table = ObjectTable::new(classes, sizing);
-        (table.ids, table.shapes) = (ids, shapes);
-        table.index();
-        table
-    }
-
-    /// A table from cached columns.
-    pub fn from_columns(classes: &[Class], sizing: Sizing, ids: &[u64], shapes: Shapes) -> ObjectTable {
-        let mut table = ObjectTable::new(classes, sizing);
-        let base = ids.first().copied().unwrap_or(0);
-        let steps: Option<Column<u32>> = ids.iter().map(|&id| step_of(base, id)).collect();
-        table.ids = match steps {
-            Some(steps) => TableIds::steps(base, &steps),
-            None => TableIds::Wide(ids.iter().copied().collect()),
-        };
-        table.shapes = shapes;
-        table.index();
-        table
-    }
-
-    /// The shape words, as the cache stores them.
-    pub fn shapes(&self) -> &Shapes {
-        &self.shapes
-    }
-
-    /// Bucket the ids for lookups, once they are all in.
-    fn index(&mut self) {
-        self.lookup = Buckets::build(self);
-    }
-
-    pub fn len(&self) -> usize {
-        self.shapes.words.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.shapes.words.is_empty()
-    }
-
-    pub fn id(&self, object: usize) -> u64 {
-        match &self.ids {
-            TableIds::Steps(base, steps) => base + (steps.get(object) << 3),
-            TableIds::Wide(wide) => wide[object],
-        }
-    }
-
-    /// The index of the object with this id.
-    pub fn lookup(&self, id: u64) -> Option<u32> {
-        let (lo, hi) = self.lookup.range(id)?;
-        let at = match &self.ids {
-            TableIds::Steps(base, steps) => {
-                let step = u64::from(step_of(*base, id)?);
-                // Within one block the two-byte parts ascend too, the long ones last.
-                if hi > lo && (hi - 1) / BLOCK == lo / BLOCK {
-                    let wanted =
-                        step.checked_sub(steps.base(lo)).and_then(|wanted| u16::try_from(wanted).ok());
-                    if let Some(wanted) = wanted.filter(|&wanted| wanted != u16::MAX) {
-                        return steps.above(lo, hi).binary_search(&wanted).ok().map(|at| (lo + at) as u32);
-                    }
-                }
-                let (mut at, mut end) = (lo, hi);
-                while at < end {
-                    let mid = at + (end - at) / 2;
-                    if steps.get(mid) < step {
-                        at = mid + 1;
-                    } else {
-                        end = mid;
-                    }
-                }
-                (at < hi && steps.get(at) == step).then_some(at)
-            }
-            TableIds::Wide(wide) => wide[lo..hi].binary_search(&id).ok().map(|i| lo + i),
-        };
-        at.map(|at| at as u32)
-    }
-
-    pub fn class(&self, object: usize) -> u32 {
-        self.shapes.class(self.shapes.words[object])
-    }
-
-    pub fn kind(&self, object: usize) -> Kind {
-        Shapes::kind(self.shapes.words[object])
-    }
-
-    pub fn shallow(&self, object: usize) -> u32 {
-        self.shallow_of(object, self.shapes.words[object])
-    }
-
-    fn shallow_of(&self, object: usize, word: u32) -> u32 {
-        let class = self.shapes.class(word) as usize;
-        match Shapes::kind(word) {
-            Kind::Instance => self.instance_shallow[class],
-            Kind::ObjectArray => {
-                self.sizing.array_size(u64::from(self.shapes.len(object, word)), self.sizing.ref_size)
-            }
-            Kind::PrimitiveArray => {
-                self.sizing.array_size(u64::from(self.shapes.len(object, word)), self.element_size[class])
-            }
-            Kind::Class => self.shapes.len(object, word),
-        }
-    }
-
-    /// Everything about one object.
-    pub fn get(&self, object: usize) -> Object {
-        let word = self.shapes.words[object];
-        let kind = Shapes::kind(word);
-        let len = match kind {
-            Kind::ObjectArray | Kind::PrimitiveArray => self.shapes.len(object, word),
-            Kind::Instance | Kind::Class => 0,
-        };
-        Object { class: self.shapes.class(word), len, shallow: self.shallow_of(object, word), kind }
-    }
-
-    /// Objects `start..end`, in order.
-    pub fn range(&self, start: usize, end: usize) -> impl Iterator<Item = Object> + '_ {
-        (start..end).map(|object| self.get(object))
-    }
-
-    /// Shallow sizes of objects `start..end`, in order.
-    pub fn shallow_range(&self, start: usize, end: usize) -> impl Iterator<Item = u32> + '_ {
-        (start..).zip(&self.shapes.words[start..end]).map(|(object, &word)| self.shallow_of(object, word))
-    }
-}
-
-/// Both hashes of every primitive array, in table order, as the index pass took them: the String hash
-/// (zero when not taken) and the grouping hash. A bit per object marks the arrays and a count per 64
-/// objects finds an array's pair.
+/// The hashes the index pass took of the primitive arrays: a list for each run of the file, and where in
+/// which the ones of each block are.
+#[derive(Clone, Default)]
 pub struct ArrayHashes {
-    arrays: Ranked,
-    values: Column<[u64; 2]>,
+    lists: Vec<HashList>,
+    parts: Vec<(usize, Range<usize>)>,
+}
+
+/// The hashes of one block.
+#[derive(Clone, Copy)]
+pub struct BlockHashes<'h> {
+    pub places: &'h [u16],
+    pub contents: &'h [u64],
+    pub strings: &'h [u64],
 }
 
 impl ArrayHashes {
-    /// One pair per primitive array in `objects`, in order; `None` when the counts disagree.
-    pub fn new(objects: &ObjectTable, values: Column<[u64; 2]>) -> Option<ArrayHashes> {
-        let arrays = Ranked::new(super::parallel::bits(objects.len(), |object| {
-            objects.kind(object) == Kind::PrimitiveArray
-        }));
-        (arrays.ones() == values.len()).then_some(ArrayHashes { arrays, values })
+    pub fn new(lists: Vec<HashList>, parts: Vec<(usize, Range<usize>)>) -> ArrayHashes {
+        ArrayHashes { lists, parts }
     }
 
-    pub fn get(&self, object: u32) -> Option<[u64; 2]> {
-        self.arrays.rank(object as usize).map(|at| self.values[at])
+    pub fn write(&self, out: &mut Writer) -> io::Result<()> {
+        out.number(self.lists.len() as u64)?;
+        for HashList { places, contents, strings } in &self.lists {
+            out.list(places)?;
+            out.list(contents)?;
+            out.list(strings)?;
+        }
+        out.rows(
+            self.parts.iter().map(|(list, part)| [*list, part.start, part.end].map(|value| value as u64)),
+        )
     }
 
-    pub fn values(&self) -> &[[u64; 2]] {
-        &self.values
+    pub fn read(input: &mut Reader) -> io::Result<ArrayHashes> {
+        let mut lists = Vec::new();
+        for _ in 0..input.number()? {
+            lists.push(HashList { places: input.list()?, contents: input.list()?, strings: input.list()? });
+        }
+        let part = |part: [u64; 3]| part.map(|value| value as usize);
+        let parts = input.rows()?.into_iter().map(part).map(|[list, start, end]| (list, start..end));
+        Ok(ArrayHashes { lists, parts: parts.collect() })
     }
-}
 
-pub struct Field {
-    pub name: u32,
-    pub ty: Ty,
-}
+    /// The String hashes were taken.
+    pub fn has_strings(&self) -> bool {
+        self.lists.iter().any(|list| !list.strings.is_empty())
+    }
 
-pub struct Static {
-    pub name: u32,
-    pub ty: Ty,
-    pub value: Value,
-}
-
-/// A reference-typed field in an instance's data, by byte offset.
-#[derive(Clone, Copy, Debug)]
-pub struct Slot {
-    pub offset: u32,
-    /// Index into [`Dump::names`].
-    pub label: u32,
-    /// The `referent` of a `java.lang.ref.Reference`: not an owning edge.
-    pub weak: bool,
-}
-
-/// The `java.lang.ref.Reference` family a class belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum RefKind {
-    Soft,
-    Weak,
-    Phantom,
-    Final,
-}
-
-impl RefKind {
-    pub const ALL: [RefKind; 4] = [RefKind::Soft, RefKind::Weak, RefKind::Phantom, RefKind::Final];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            RefKind::Soft => "soft",
-            RefKind::Weak => "weak",
-            RefKind::Phantom => "phantom",
-            RefKind::Final => "final",
+    /// The hashes of the block at `at`.
+    pub fn of(&self, at: usize) -> BlockHashes<'_> {
+        let (list, part) = &self.parts[at];
+        let HashList { places, contents, strings } = &self.lists[*list];
+        BlockHashes {
+            places: &places[part.clone()],
+            contents: &contents[part.clone()],
+            strings: strings.get(part.clone()).unwrap_or(&[]),
         }
     }
 
-    pub fn class_name(self) -> &'static str {
-        match self {
-            RefKind::Soft => "java.lang.ref.SoftReference",
-            RefKind::Weak => "java.lang.ref.WeakReference",
-            RefKind::Phantom => "java.lang.ref.PhantomReference",
-            RefKind::Final => "java.lang.ref.FinalReference",
+    /// Keep the grouping hashes of the arrays `keep` accepts by block and place, and drop the rest.
+    pub fn retain(&mut self, keep: impl Fn(usize, u16) -> bool + Sync) {
+        let mut parts: Vec<Vec<(usize, Range<usize>)>> = vec![Vec::new(); self.lists.len()];
+        for (at, (list, part)) in self.parts.iter().enumerate() {
+            parts[*list].push((at, part.clone()));
         }
-    }
-}
-
-#[derive(Default)]
-pub struct Class {
-    pub id: u64,
-    pub name: String,
-    pub superclass: u32,
-    pub loader: u64,
-    /// Declared instance fields in layout order: own fields first, then up the chain.
-    pub fields: Vec<Field>,
-    pub statics: Vec<Static>,
-    /// Bytes of field data an instance carries, whole chain.
-    pub data_len: u32,
-    /// Shallow size of one instance; arrays are sized per object.
-    pub shallow: u32,
-    /// Field bytes under the size convention, whole chain.
-    pub footprint: u32,
-    pub slots: Vec<Slot>,
-    /// Element type of an array class.
-    pub element_type: Option<Ty>,
-    /// Had a class dump record, so its layout is known.
-    pub dumped: bool,
-    pub instances: u64,
-    /// Set on `java.lang.ref.Reference` subclasses.
-    pub ref_kind: Option<RefKind>,
-}
-
-impl Class {
-    /// A class with nothing known yet beyond its name and id.
-    pub fn placeholder(name: String, id: u64) -> Class {
-        Class { id, name, superclass: NONE, ..Class::default() }
+        for parts in &mut parts {
+            parts.sort_unstable_by_key(|(_, part)| part.start);
+        }
+        let moved = parallel::chunks(&mut self.lists, |first, lists| {
+            let mut moved = Vec::new();
+            for (list, parts) in lists.iter_mut().zip(&parts[first..]) {
+                let mut kept = 0;
+                for (at, part) in parts {
+                    let start = kept;
+                    for index in part.clone() {
+                        if keep(*at, list.places[index]) {
+                            list.places[kept] = list.places[index];
+                            list.contents[kept] = list.contents[index];
+                            kept += 1;
+                        }
+                    }
+                    moved.push((*at, start..kept));
+                }
+                list.places.truncate(kept);
+                list.contents.truncate(kept);
+                list.places.shrink_to_fit();
+                list.contents.shrink_to_fit();
+                list.strings = Vec::new();
+            }
+            moved
+        });
+        for (at, part) in moved.into_iter().flatten() {
+            self.parts[at].1 = part;
+        }
     }
 }
 
@@ -480,14 +291,15 @@ pub struct Dump {
     pub chunks: Vec<(u64, u64)>,
     /// The same records in smaller pieces, with the ids in each.
     pub pieces: Vec<Piece>,
-    /// Interned field names, referenced by `Slot::label` and `Field::name`.
-    pub names: Vec<String>,
+    /// Interned field names, by the labels in `Field::name` and `Static::name`.
+    pub names: Names,
     pub symbols: Symbols,
-    pub classes: Vec<Class>,
-    pub objects: ObjectTable,
-    /// Primitive array hashes and boxed value tallies from the index pass; `None` when it did not take them.
-    pub array_hashes: Option<ArrayHashes>,
-    pub boxed_values: Option<FastMap<(u32, u64), u64>>,
+    pub classes: Classes,
+    /// By class: the object that stands for it, `NONE` when there is none.
+    pub class_objects: Vec<u32>,
+    pub objects: Objects,
+    /// The values of the boxed classes.
+    pub boxed: Vec<Tally>,
     pub roots: Vec<(u32, Root)>,
     pub dangling_roots: u64,
     /// Objects ART marked unreachable: counted, never roots.
@@ -495,151 +307,12 @@ pub struct Dump {
     pub threads: Vec<Thread>,
     pub traces: HashMap<u32, Trace>,
     pub frames: FastMap<u64, Frame>,
-    pub class_by_serial: HashMap<u32, u32>,
+    pub class_by_serial: FastMap<u32, u32>,
     /// `java.lang.Class`, `java.lang.String`, and the `value` / `name` labels.
     pub class_class: u32,
     pub string_class: u32,
     pub value_label: u32,
     pub name_label: u32,
-}
-
-/// An id's 8-byte steps above `base`, if it is aligned and within four bytes of them.
-fn step_of(base: u64, id: u64) -> Option<u32> {
-    let distance = id.checked_sub(base).filter(|distance| distance.trailing_zeros() >= 3)?;
-    u32::try_from(distance >> 3).ok()
-}
-
-/// Buckets widen until the id span needs at most this many, or as many as there are objects.
-const MAX_BUCKETS: u64 = 1 << 22;
-
-/// The object table bucketed by address range: a short binary search per id, not a hash lookup.
-struct Buckets {
-    min: u64,
-    max: u64,
-    shift: u32,
-    starts: Vec<u32>,
-}
-
-impl Buckets {
-    fn empty() -> Buckets {
-        Buckets { min: 1, max: 0, shift: 0, starts: vec![0, 0] }
-    }
-
-    fn build(table: &ObjectTable) -> Buckets {
-        let Some(last) = table.len().checked_sub(1) else { return Buckets::empty() };
-        let (min, max) = (table.id(0), table.id(last));
-        let span = max - min + 1;
-        let limit = (table.len() as u64).clamp(1, MAX_BUCKETS);
-        let mut shift = 0;
-        while (span >> shift) > limit {
-            shift += 1;
-        }
-        let bucket_count = ((span - 1) >> shift) as usize + 1;
-        let mut starts = vec![0u32; bucket_count + 1];
-        for object in 0..table.len() {
-            starts[((table.id(object) - min) >> shift) as usize + 1] += 1;
-        }
-        for i in 0..bucket_count {
-            starts[i + 1] += starts[i];
-        }
-        Buckets { min, max, shift, starts }
-    }
-
-    /// The table range an id would be in.
-    fn range(&self, id: u64) -> Option<(usize, usize)> {
-        if id < self.min || id > self.max {
-            return None;
-        }
-        let bucket = ((id - self.min) >> self.shift) as usize;
-        Some((self.starts[bucket] as usize, self.starts[bucket + 1] as usize))
-    }
-}
-
-/// The class with exactly this name that has a layout, else any with the name.
-pub fn class_named(classes: &[Class], name: &str) -> Option<u32> {
-    let named = |class: &Class| class.name == name;
-    let dumped = classes.iter().position(|class| named(class) && class.dumped);
-    dumped.or_else(|| classes.iter().position(named)).map(|i| i as u32)
-}
-
-/// A class and its superclasses, nearest first.
-pub fn ancestry(classes: &[Class], class: u32) -> impl Iterator<Item = u32> + '_ {
-    let known = |class: u32| (class != NONE).then_some(class);
-    std::iter::successors(known(class), move |&current| known(classes[current as usize].superclass))
-        .take(MAX_CLASS_DEPTH)
-}
-
-/// Instance field layout for `class`: `(name, type, offset)` up the chain.
-pub fn field_layout(classes: &[Class], id_size: u32, class: u32) -> Vec<(u32, Ty, u32)> {
-    let mut out = Vec::new();
-    let mut offset = 0u32;
-    for ancestor in ancestry(classes, class) {
-        for field in &classes[ancestor as usize].fields {
-            out.push((field.name, field.ty, offset));
-            offset += field.ty.size(id_size);
-        }
-    }
-    out
-}
-
-/// Offset and type of the instance field called `name`, if `class` has one.
-pub fn field_offset(
-    classes: &[Class],
-    names: &[String],
-    id_size: u32,
-    class: u32,
-    name: &str,
-) -> Option<(u32, Ty)> {
-    let id = names.iter().position(|interned| interned == name)? as u32;
-    field_layout(classes, id_size, class)
-        .into_iter()
-        .find(|&(field_id, _, _)| field_id == id)
-        .map(|(_, ty, offset)| (offset, ty))
-}
-
-/// `java/util/Map$Entry`, `[I`, `[Ljava/lang/String;` as source spells them.
-pub fn pretty_class_name(raw: &str) -> String {
-    match raw.strip_prefix('[') {
-        None => raw.replace('/', "."),
-        Some(rest) => {
-            let dims = 1 + rest.bytes().take_while(|&c| c == b'[').count();
-            let base = &rest[dims - 1..];
-            let element = match base.as_bytes().first().copied() {
-                Some(b'L') => base[1..].trim_end_matches(';').replace('/', "."),
-                first => {
-                    first.and_then(Ty::from_descriptor).map_or("?".to_string(), |ty| ty.name().to_string())
-                }
-            };
-            format!("{element}{}", "[]".repeat(dims))
-        }
-    }
-}
-
-/// The element type an array class holds, from either name form.
-pub fn array_element_type(raw: &str, pretty: &str) -> Option<Ty> {
-    if let Some(rest) = raw.strip_prefix('[') {
-        return Some(match rest.as_bytes().first() {
-            Some(b'[' | b'L') => Ty::Object,
-            Some(&descriptor) => Ty::from_descriptor(descriptor)?,
-            None => return None,
-        });
-    }
-    let base = pretty.strip_suffix("[]")?;
-    if base.ends_with("[]") {
-        return Some(Ty::Object);
-    }
-    Some(
-        [Ty::Bool, Ty::Char, Ty::Float, Ty::Double, Ty::Byte, Ty::Short, Ty::Int, Ty::Long]
-            .into_iter()
-            .find(|ty| ty.name() == base)
-            .unwrap_or(Ty::Object),
-    )
-}
-
-/// The package part of a class name; arrays and default-package classes give "".
-pub fn package_of(name: &str) -> &str {
-    let base = name.trim_end_matches("[]");
-    base.rfind('.').map_or("", |i| &base[..i])
 }
 
 impl Dump {
@@ -652,7 +325,7 @@ impl Dump {
     }
 
     pub fn class_name(&self, object: u32) -> &str {
-        &self.class_of(object).name
+        self.classes.name(self.objects.class(object as usize))
     }
 
     pub fn class_by_serial(&self, serial: u32) -> Option<u32> {
@@ -661,7 +334,7 @@ impl Dump {
 
     /// The class with exactly this name that has a layout, else any with the name.
     pub fn class_named(&self, name: &str) -> Option<u32> {
-        class_named(&self.classes, name)
+        self.classes.named(name)
     }
 
     /// Whether `class` is `base` or extends it.
@@ -671,32 +344,34 @@ impl Dump {
 
     /// A class and its superclasses, nearest first.
     pub fn ancestry(&self, class: u32) -> impl Iterator<Item = u32> + '_ {
-        ancestry(&self.classes, class)
+        self.classes.ancestry(class)
     }
 
     /// Index of an interned field name.
     pub fn name_id(&self, name: &str) -> Option<u32> {
-        self.names.iter().position(|interned| interned == name).map(|i| i as u32)
+        self.names.find(name)
     }
 
     /// Instance field layout for `class`: `(name, type, offset)` up the chain.
     pub fn field_layout(&self, class: u32) -> Vec<(u32, Ty, u32)> {
-        field_layout(&self.classes, self.header.id_size, class)
+        self.classes.field_layout(self.header.id_size, class).collect()
     }
 
     /// Offset and type of the instance field called `name`, if `class` has one.
     pub fn field_offset(&self, class: u32, name: &str) -> Option<(u32, Ty)> {
-        field_offset(&self.classes, &self.names, self.header.id_size, class, name)
+        self.classes.field_offset(self.header.id_size, class, |place| {
+            self.names.get(self.classes.field_at(place).name) == name
+        })
     }
 
     /// The label a class-object edge carries for its `k`-th static field.
     pub fn static_name(&self, class: u32, index: usize) -> &str {
-        &self.names[self.classes[class as usize].statics[index].name as usize]
+        self.names.get(self.classes.statics(class)[index].name)
     }
 
     pub fn static_value(&self, class: u32, name: &str) -> Option<Value> {
-        let statics = &self.classes[class as usize].statics;
-        statics.iter().find(|field| self.names[field.name as usize] == name).map(|field| field.value)
+        let mut statics = self.classes.statics(class).iter();
+        statics.find(|field| self.names.get(field.name) == name).map(Static::value)
     }
 
     /// A thread's stack, top frame first.
@@ -708,11 +383,9 @@ impl Dump {
     /// `Class.method(File.java:12)` for a frame id.
     pub fn frame_text(&self, frame_id: u64) -> String {
         let Some(frame) = self.frames.get(&frame_id) else { return format!("<frame 0x{frame_id:x}>") };
-        let class = self
-            .class_by_serial(frame.class_serial)
-            .map_or("?", |idx| self.classes[idx as usize].name.as_str());
-        let method = self.symbols.get(frame.method_id).unwrap_or("?");
-        let source = self.symbols.get(frame.source_id).unwrap_or("");
+        let class = self.class_by_serial(frame.class_serial).map_or("?", |class| self.classes.name(class));
+        let method = self.symbols.get(frame.method_id).unwrap_or("?".into());
+        let source = self.symbols.get(frame.source_id).unwrap_or_default();
         let line = match frame.line {
             n if n > 0 => format!(":{n}"),
             -2 => " compiled".to_string(),
@@ -731,13 +404,5 @@ impl Dump {
         let thread = self.threads.iter().find(|thread| thread.serial == thread_serial)?;
         let trace = self.traces.get(&thread.trace_serial)?;
         trace.frames.get(frame as usize).map(|id| self.frame_text(*id))
-    }
-
-    pub fn total_shallow(&self) -> u64 {
-        super::parallel::ranges(self.objects.len(), |lo, hi| {
-            self.objects.shallow_range(lo, hi).map(u64::from).sum::<u64>()
-        })
-        .into_iter()
-        .sum()
     }
 }

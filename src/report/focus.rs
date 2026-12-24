@@ -26,14 +26,13 @@ impl Render<'_, '_> {
         }
         let classes: Vec<u32> =
             plan.focus_classes.iter().copied().take(self.top().min(MAX_FOCUS_CLASSES)).collect();
-        let referrers =
-            heap.referrers(|object| classes.iter().position(|&class| class == heap.class(object)));
-        for (i, &class_index) in classes.iter().enumerate() {
+        let surveyed = heap.survey(&classes);
+        for (&class_index, surveyed) in classes.iter().zip(&surveyed) {
             let class = &heap.dump.classes[class_index as usize];
             let row = self.histogram_row(class_index);
             self.section(
                 out,
-                &format!("class {}", class.name),
+                &format!("class {}", self.class_name(class_index)),
                 &format!(
                     "{} instances | {} shallow | {} retained ({})",
                     commas(row.instances),
@@ -46,7 +45,7 @@ impl Render<'_, '_> {
                 .dump
                 .field_layout(class_index)
                 .iter()
-                .map(|(name, ty, _)| format!("{} {}", ty.name(), heap.dump.names[*name as usize]))
+                .map(|&(name, ty, _)| format!("{} {}", ty.name(), heap.dump.names.get(name)))
                 .collect();
             if !fields.is_empty() {
                 outln!(out, "    fields    {}", fields.join(" | "));
@@ -54,25 +53,32 @@ impl Render<'_, '_> {
             if class.superclass != NONE {
                 outln!(out, "    extends   {}", self.class_name(class.superclass));
             }
-            if !class.statics.is_empty() {
-                let statics: Vec<String> = class
-                    .statics
+            let statics = heap.dump.classes.statics(class_index);
+            if !statics.is_empty() {
+                let statics: Vec<String> = statics
                     .iter()
                     .enumerate()
                     .map(|(index, field)| {
-                        format!("{} = {}", heap.dump.static_name(class_index, index), self.value(field.value))
+                        format!(
+                            "{} = {}",
+                            heap.dump.static_name(class_index, index),
+                            self.value(field.value())
+                        )
                     })
                     .collect();
                 outln!(out, "    statics   {}", statics.join(" | "));
             }
-            if let Some(held_by) = referrers.get(i).filter(|held_by| !held_by.is_empty()) {
-                outln!(out, "    held by   {}", self.referrers(held_by, 6));
+            if !surveyed.referrers.is_empty() {
+                outln!(out, "    held by   {}", self.referrers(&surveyed.referrers, 6));
+            }
+            for owners in heap
+                .owners_of(&[(class_index, &surveyed.dominators)])
+                .iter()
+                .filter(|owners| !owners.is_empty())
+            {
+                outln!(out, "    owned by  {}", self.owners(owners));
             }
             let instances = heap.instances_of(class_index);
-            let owners = heap.owners_of(&instances);
-            if !owners.is_empty() {
-                outln!(out, "    owned by  {}", self.owners(&owners));
-            }
             let (keeps, kept) = heap.keeps_of_class(class_index);
             if kept > row.instances {
                 outln!(out, "    keeps     {} objects: {}", commas(kept), self.keeps(&keeps));
@@ -126,12 +132,12 @@ impl Render<'_, '_> {
                 self.dim_line(out, "fields");
                 let mut shown = 0;
                 if let Some(&class) = heap.class_objects.get(&object).filter(|_| record.kind == Kind::Class) {
-                    for (index, field) in dump.classes[class as usize].statics.iter().enumerate() {
+                    for (index, field) in dump.classes.statics(class).iter().enumerate() {
                         outln!(
                             out,
                             "    {:<22}  {}",
                             format!("static {}", dump.static_name(class, index)),
-                            self.value(field.value)
+                            self.value(field.value())
                         );
                         shown += 1;
                     }
@@ -141,7 +147,7 @@ impl Render<'_, '_> {
                             .and_then(|raw| raw.data.get(offset as usize..))
                             .and_then(|bytes| Value::decode(ty, bytes, dump.header.id_size))
                             .map_or(self.dim("?"), |decoded| self.value(decoded));
-                        outln!(out, "    {:<22}  {value}", dump.names[name as usize]);
+                        outln!(out, "    {:<22}  {value}", dump.names.get(name));
                         shown += 1;
                     }
                 }
@@ -150,10 +156,11 @@ impl Render<'_, '_> {
                 }
             }
             Kind::ObjectArray => {
-                let edges = heap.graph.edges(object);
-                let set = format!("{} of {} set", commas(edges.len() as u64), commas(u64::from(record.len)));
+                let edges = || dump.objects.edges(object);
+                let set =
+                    format!("{} of {} set", commas(edges().count() as u64), commas(u64::from(record.len)));
                 self.dim_line(out, &format!("elements  {set}"));
-                for (target, label) in edges.iter().take(self.top()) {
+                for (target, label) in edges().take(self.top()) {
                     outln!(
                         out,
                         "    {:<8}  {}  {}",
@@ -192,7 +199,7 @@ impl Render<'_, '_> {
                 self.dim_line(out, &format!("… {more} more entries"));
             }
         }
-        let owners = heap.dominators.dominators_of(heap.graph.root, object);
+        let owners = heap.dominators_of(object);
         let chain: Vec<String> =
             owners.iter().take(OWNERS_SHOWN).map(|&owner| self.describe(owner)).collect();
         let more = if owners.len() > OWNERS_SHOWN {
@@ -224,16 +231,17 @@ impl Render<'_, '_> {
                 );
             }
         }
-        let children = heap.dominators.children(object);
+        let children = heap.children(object);
         if !children.is_empty() {
             let count = commas(children.len() as u64);
             self.dim_line(out, &format!("retains {count} objects directly dominated, biggest first"));
-            for &child in children.iter().take(self.top()) {
+            let shown = &children[..children.len().min(self.top())];
+            for (&child, label) in shown.iter().zip(dump.objects.labels_of(object, shown)) {
                 outln!(
                     out,
                     "    {:>8}  {}  {}",
                     human_bytes(heap.retained(child) as f64),
-                    self.label(Some(object), heap.graph.label_of(object, child)),
+                    self.label(Some(object), label),
                     self.describe(child)
                 );
             }
@@ -270,15 +278,14 @@ impl Render<'_, '_> {
             return;
         }
         let shown: Vec<u32> = found.iter().take(self.top()).copied().collect();
-        let referrers = heap.referrers(|object| shown.iter().position(|&string| string == object));
+        let referrers = heap.referrers(&shown);
         for (i, &string) in shown.iter().enumerate() {
             outln!(out, "    {:>8}  {}", human_bytes(heap.retained(string) as f64), self.describe(string));
             if let Some(held_by) = referrers.get(i).filter(|held_by| !held_by.is_empty()) {
                 outln!(out, "              held by   {}", self.referrers(held_by, 4));
             }
             let owners: Vec<String> = heap
-                .dominators
-                .dominators_of(heap.graph.root, string)
+                .dominators_of(string)
                 .iter()
                 .take(FOUND_OWNERS)
                 .map(|&owner| self.describe(owner))
@@ -340,19 +347,20 @@ pub fn resolve_path(heap: &Heap, text: &str) -> Result<u32> {
                 let label = dump
                     .name_id(field)
                     .ok_or_else(|| Error::Usage(format!("{name} has no static field {field}")))?;
-                heap.graph
+                dump.objects
                     .field(current, label)
                     .ok_or_else(|| Error::Usage(format!("static {name}.{field} is null or not an object")))?
             } else {
                 heap.field(current, field)
-                    .or_else(|| dump.name_id(field).and_then(|label| heap.graph.field(current, label)))
+                    .or_else(|| dump.name_id(field).and_then(|label| dump.objects.field(current, label)))
                     .ok_or_else(|| {
                         Error::Usage(format!("no reference field `{field}` on {}", dump.class_name(current)))
                     })?
             };
             for index in indices {
                 current = heap
-                    .graph
+                    .dump
+                    .objects
                     .field(current, ARRAY_ELEMENT | index)
                     .ok_or_else(|| Error::Usage(format!("element [{index}] is null or out of range")))?;
             }
@@ -378,9 +386,8 @@ fn find_class(dump: &crate::dump::Dump, name: &str) -> Option<u32> {
         return Some(class);
     }
     let pattern = Pattern::parse(&format!("={name}"));
-    let mut hits = (0..dump.classes.len() as u32).filter(|&class| {
-        dump.classes[class as usize].dumped && pattern.matches(&dump.classes[class as usize].name)
-    });
+    let mut hits = (0..dump.classes.len() as u32)
+        .filter(|&class| dump.classes[class as usize].dumped && pattern.matches(dump.classes.name(class)));
     match (hits.next(), hits.next()) {
         (Some(class), None) => Some(class),
         _ => None,

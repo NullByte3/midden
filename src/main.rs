@@ -1,8 +1,11 @@
-//! midden: analyse a JVM heap dump in the terminal. An index pass and a reference pass build the
-//! object graph; detail passes read only what the report prints.
+//! midden: analyse a JVM heap dump in the terminal. One read of the dump builds the object graph; detail
+//! passes read only what the report prints.
 
 mod analysis;
+mod blocks;
+mod boxed;
 mod cache;
+mod classes;
 mod cli;
 mod detail;
 mod dom;
@@ -12,9 +15,12 @@ mod fmt;
 mod graph;
 mod hash;
 mod hprof;
+mod ids;
 mod index;
+mod objects;
 mod options;
 mod parallel;
+mod paths;
 mod pattern;
 mod report;
 mod shell;
@@ -22,6 +28,7 @@ mod sizes;
 mod source;
 mod store;
 mod strings;
+mod sweep;
 
 pub use options::Sort;
 pub use sizes::SizeMode;
@@ -35,12 +42,13 @@ use std::thread;
 use clap::Parser;
 
 use analysis::Heap;
+use analysis::duplicates::{Duplicates, Texts};
 use detail::{Fetched, Filter, Request};
 use error::{Error, Result};
 use graph::{Graph, ReferencePolicy};
 use options::Section;
 use pattern::Pattern;
-use report::{Inputs, Plan, View};
+use report::{Findings, Inputs, Plan, View};
 use source::{Progress, Source};
 
 use cli::{Args, ColorWhen};
@@ -69,19 +77,24 @@ fn run(args: &Args) -> Result<()> {
     let interactive = io::stderr().is_terminal() && !args.json;
     let reference_policy = ReferencePolicy { soft: args.include_soft, weak: args.include_weak };
     let progress = Arc::new(Progress::new(interactive));
-    let opts =
-        Load { reference_policy, sizes: args.sizes, cache: !args.no_cache, progress: Arc::clone(&progress) };
+    let opts = Load {
+        reference_policy,
+        sizes: args.sizes,
+        cache: !args.no_cache,
+        string_hashes: args.baseline.is_some(),
+        progress: Arc::clone(&progress),
+    };
 
     // Baseline first, so only its snapshot outlives the load.
     let baseline = match &args.baseline {
-        Some(path) => analyse(load(path, &opts)?, view.clone(), |session| {
+        Some(path) => analyse(load(path, &opts)?, view.clone(), false, |session| {
             let histogram = session.heap.histogram();
             Ok(Some(session.heap.snapshot(&histogram, session.inputs.duplicates.as_ref())))
         })?,
         None => None,
     };
 
-    analyse(load(&args.file, &opts)?, view, |mut session| {
+    analyse(load(&args.file, &opts)?, view, true, |mut session| {
         (session.json, session.color) = (args.json, use_color(args.color));
         session.inputs.baseline = baseline;
         progress.end();
@@ -95,20 +108,33 @@ fn run(args: &Args) -> Result<()> {
     })
 }
 
-/// Build the heap of a load, read its details and hand its session to `then`. The cache write only reads
-/// the index, so it runs beside the analysis; the detail read runs beside the dominator tree.
-fn analyse<T>(loaded: Loaded, view: View, then: impl FnOnce(Session) -> Result<T>) -> Result<T> {
+/// Build the heap of a load, read its details and hand its session to `then`, which `shows` the view or not.
+/// The cache write only reads the index, so it runs beside the analysis.
+fn analyse<T>(loaded: Loaded, view: View, shows: bool, then: impl FnOnce(Session) -> Result<T>) -> Result<T> {
+    let Loaded { dump, graph, hashes, source, index } = loaded;
+    let (dump, graph) = (&dump, &graph);
     thread::scope(|scope| {
-        scope.spawn(|| save(&loaded.dump, &loaded.graph, loaded.index.as_ref()));
-        let progress = &loaded.source.progress;
-        progress.stage("computing dominators");
-        let (heap, details) = Heap::build(&loaded.dump, &loaded.graph, &view.excludes, |heap| {
-            let details = read_details(heap, &loaded.source, &view);
-            progress.stage("computing dominators");
-            details
+        if let Some((dir, key)) = &index {
+            let started = std::fs::create_dir_all(dir)
+                .and_then(|()| cache::start(&cache::index_path(dir, key), key, &hashes));
+            scope.spawn(move || match started.and_then(|unfinished| unfinished.finish(dump, graph)) {
+                Ok(()) => cache::sweep(dir, key),
+                Err(e) => eprintln!("midden: not caching the index: {e}"),
+            });
+        }
+        let (strings, others) = sort_out_texts(dump, hashes, &source, &view)?;
+        source.progress.stage("computing dominators");
+        let (heap, arrays) = Heap::new(dump, graph, &view.excludes, others, view.groups);
+        let (findings, details) = thread::scope(|scope| {
+            let details = parallel::aside(scope, || read_details(&heap, &source, &view));
+            let findings = (shows && !view.focused()).then(|| Findings::find(&heap, &view));
+            (findings, details.take())
         });
-        let mut session = Session::new(heap, loaded.source, view);
-        session.prepare(details?);
+        let mut details = details?;
+        (details.inputs.duplicates, details.inputs.array_duplicates) = (strings, arrays);
+        let mut session = Session::new(heap, source, view);
+        session.findings = findings;
+        session.prepare(details);
         then(session)
     })
 }
@@ -117,26 +143,18 @@ struct Load {
     reference_policy: ReferencePolicy,
     sizes: SizeMode,
     cache: bool,
+    /// Take the String hash, which only a baseline shows.
+    string_hashes: bool,
     progress: Arc<Progress>,
 }
 
 struct Loaded {
     dump: dump::Dump,
     graph: Graph,
+    hashes: dump::ArrayHashes,
     source: Source,
     /// Set when this load built the index, so the cache should be written.
     index: Option<(PathBuf, cache::Key)>,
-}
-
-/// Write the index cache and sweep out older ones.
-fn save(dump: &dump::Dump, graph: &Graph, index: Option<&(PathBuf, cache::Key)>) {
-    let Some((dir, key)) = index else { return };
-    let saved = std::fs::create_dir_all(dir)
-        .and_then(|()| cache::save(&cache::index_path(dir, key), key, dump, graph));
-    match saved {
-        Ok(()) => cache::sweep(dir, key),
-        Err(e) => eprintln!("midden: not caching the index: {e}"),
-    }
 }
 
 /// The index and reference passes, or the cache when it has them.
@@ -151,11 +169,12 @@ fn load(path: &Path, opts: &Load) -> Result<Loaded> {
     let seekable = reader.view.clone().or_else(|| copy.and_then(|file| hprof::View::file(&file).ok()));
     let mut source =
         Source { dump: path.to_path_buf(), seekable, id_size: 0, progress: Arc::clone(&opts.progress) };
-    if let Some((dump, graph)) =
-        dir.as_ref().and_then(|dir| cache::load(&cache::index_path(dir, &key), &key, &name))
+    if let Some((dump, graph, hashes)) = dir
+        .as_ref()
+        .and_then(|dir| cache::load(&cache::index_path(dir, &key), &key, &name, opts.string_hashes))
     {
         source.id_size = dump.header.id_size;
-        return Ok(Loaded { dump, graph, source, index: None });
+        return Ok(Loaded { dump, graph, hashes, source, index: None });
     }
 
     let mut inflating = None;
@@ -183,27 +202,25 @@ fn load(path: &Path, opts: &Load) -> Result<Loaded> {
     }
     opts.progress.begin("indexing objects", reader.view.as_ref().map_or(0, |view| view.len));
     reader.progress = opts.progress.counter(0);
-    let mut indexer = index::Indexer::new(header.id_size);
-    // Splitting only pays for the merge with more than one worker.
-    let view = reader.view.clone().filter(|_| parallel::threads() > 1);
-    let mut walked = hprof::walk(&mut reader, &mut indexer, view.is_some())?;
-    if let Some(view) = &view
-        && !walked.segments.is_empty()
-        && !indexer.read_segments(view, &mut walked, &opts.progress)
-    {
-        opts.progress.begin("indexing objects", view.len);
-        (reader, _) = hprof::Reader::open(path)?;
+    let options = index::Options {
+        policy: opts.reference_policy,
+        sizes: opts.sizes,
+        string_hashes: opts.string_hashes,
+    };
+    let reopen = || {
+        opts.progress.begin("indexing objects", 0);
+        let (mut reader, _) = hprof::Reader::open(path)?;
         reader.progress = opts.progress.counter(0);
-        indexer = index::Indexer::new(header.id_size);
-        walked = hprof::walk(&mut reader, &mut indexer, false)?;
-    }
+        Ok(reader)
+    };
+    let (index::Index { dump, graph, hashes }, mut reader) =
+        index::index(&name, reader, header, options, &opts.progress, reopen)?;
     if let (true, Some(part), Some(dir)) = (reader.finish_tee().map_err(err)?, inflating, &dir) {
         let done = cache::inflated_path(dir, &key);
         if std::fs::rename(&part, &done).is_ok() {
             source.seekable = hprof::View::file(&done).ok();
         }
     }
-    let (dump, references) = indexer.finish(&name, &reader, header, walked, opts.sizes)?;
     drop(reader);
     if dump.objects.is_empty() {
         return Err(Error::Dump(format!(
@@ -211,8 +228,7 @@ fn load(path: &Path, opts: &Load) -> Result<Loaded> {
         )));
     }
     source.id_size = dump.header.id_size;
-    let graph = graph::build(&dump, &source, opts.reference_policy, references)?;
-    Ok(Loaded { dump, graph, source, index: dir.map(|dir| (dir, key)) })
+    Ok(Loaded { dump, graph, hashes, source, index: dir.map(|dir| (dir, key)) })
 }
 
 /// One analysed dump and what has been read from it; the report and the shell render views of it.
@@ -221,9 +237,9 @@ pub struct Session<'a> {
     source: Source,
     pub view: View,
     pub inputs: Inputs,
+    /// What the sections of `view` show, for the first time it is shown.
+    findings: Option<Findings>,
     fetched: Fetched,
-    /// Every String with its backing array.
-    strings: Vec<(u32, u32)>,
     json: bool,
     color: bool,
 }
@@ -235,8 +251,8 @@ impl<'a> Session<'a> {
             source,
             view,
             inputs: Inputs::default(),
+            findings: None,
             fetched: Fetched::default(),
-            strings: Vec::new(),
             json: false,
             color: false,
         }
@@ -244,8 +260,7 @@ impl<'a> Session<'a> {
 
     /// Take in the first detail read; search hits are ranked by retained size, so only now.
     fn prepare(&mut self, details: Details) {
-        let Details { strings, fetched, names, inputs } = details;
-        self.strings = strings;
+        let Details { fetched, names, inputs } = details;
         self.inputs = inputs;
         self.take_search(&fetched);
         self.heap.thread_names = names;
@@ -260,14 +275,22 @@ impl<'a> Session<'a> {
             self.inputs.matched = Vec::new();
             return;
         }
-        let mut by_array: dump::FastMap<u64, u32> = dump::FastMap::default();
-        for &(string, array) in &self.strings {
-            by_array.entry(dump.objects.id(array as usize)).or_insert(string);
+        // The first String of each array found.
+        let mut first_of: dump::FastMap<u32, u32> =
+            fetched.found.iter().filter_map(|&id| dump.lookup(id)).map(|array| (array, dump::NONE)).collect();
+        // Looked for only when a search found some.
+        let strings = if first_of.is_empty() { Vec::new() } else { strings::strings(dump) };
+        for (string, array) in strings {
+            if let Some(first) = first_of.get_mut(&array)
+                && (*first == dump::NONE || dump.objects.order(string, *first).is_lt())
+            {
+                *first = string;
+            }
         }
-        let mut found: Vec<u32> = fetched.found.iter().filter_map(|id| by_array.get(id).copied()).collect();
-        found.sort_by(|&a, &b| heap.retained(b).cmp(&heap.retained(a)).then(a.cmp(&b)));
+        let mut found: Vec<u32> = first_of.into_values().filter(|&string| string != dump::NONE).collect();
+        heap.sort_biggest(&mut found);
         let mut matched: Vec<u32> = fetched.matched.iter().filter_map(|&id| dump.lookup(id)).collect();
-        matched.sort_by(|&a, &b| heap.retained(b).cmp(&heap.retained(a)).then(a.cmp(&b)));
+        heap.sort_biggest(&mut matched);
         self.inputs.found = found;
         self.inputs.matched = matched;
     }
@@ -275,7 +298,7 @@ impl<'a> Session<'a> {
     /// Run a search read for the shell.
     pub fn search(&mut self, find: Option<&str>, filter: Option<&str>) -> Result<()> {
         let mut request = Request::default();
-        add_search(&self.heap, &self.strings, &mut request, find, filter)?;
+        add_search(&self.heap, &mut request, find, filter)?;
         let fetched = detail::fetch(&self.source, self.heap.dump, request)?;
         self.take_search(&fetched);
         Ok(())
@@ -284,7 +307,7 @@ impl<'a> Session<'a> {
     /// Render a view, reading whatever strings it needs first.
     pub fn show(&mut self, view: &View) -> Result<String> {
         self.source.progress.stage("building the report");
-        let plan = Plan::new(&self.heap, view, &self.inputs)?;
+        let plan = Plan::new(&self.heap, view, &self.inputs, self.findings.take())?;
         let want: Vec<u64> =
             plan.wants().into_iter().filter(|id| !self.fetched.raw.contains_key(id)).collect();
         if !want.is_empty() {
@@ -303,49 +326,57 @@ impl<'a> Session<'a> {
 
 /// What the first detail read brought back, and what the report makes of it before the dominators.
 struct Details {
-    /// Every String with its backing array.
-    strings: Vec<(u32, u32)>,
     fetched: Fetched,
     /// One per `dump.threads`.
     names: Vec<String>,
     inputs: Inputs,
 }
 
-/// First detail read: thread names, array hashes, boxed values, direct buffer bodies and any search, then
-/// the duplicate groups and the rest that need no dominators. It runs while the dominator tree is built.
+/// Whether the report has a section: a focused view has none.
+fn shows(view: &View, section: Section) -> bool {
+    view.sections.has(section) && !view.focused()
+}
+
+/// Group the Strings by content, and keep only the hashes of the arrays that belong to none, as far as the
+/// report shows either.
+fn sort_out_texts(
+    dump: &dump::Dump,
+    mut hashes: dump::ArrayHashes,
+    source: &Source,
+    view: &View,
+) -> Result<(Option<Duplicates>, Option<dump::ArrayHashes>)> {
+    let (strings, arrays) = (shows(view, Section::Strings), shows(view, Section::Arrays));
+    if !strings && !arrays {
+        return Ok((None, None));
+    }
+    let mut texts = Texts::new(dump, &hashes);
+    let mut duplicates = None;
+    if strings {
+        let request = Request { hash: texts.left_out(), ..Request::default() };
+        let fetched = detail::fetch(source, dump, request)?;
+        duplicates = Some(texts.duplicates(view.groups, |id| fetched.hashes_of(id)));
+    }
+    let owned = texts.into_owned();
+    if !arrays {
+        return Ok((duplicates, None));
+    }
+    let blocks = dump.objects.blocks();
+    hashes.retain(|at, place| !owned.get(blocks[at].first as usize + usize::from(place)));
+    Ok((duplicates, Some(hashes)))
+}
+
+/// First detail read: thread names, direct buffer bodies and any search.
 fn read_details(heap: &Heap, source: &Source, view: &View) -> Result<Details> {
-    let (dump, graph) = (heap.dump, heap.graph);
-    let strings = strings::strings(dump, graph);
+    let dump = heap.dump;
     let mut request = Request::default();
     for thread in &dump.threads {
         if let Some(name) = heap.field(thread.object, "name") {
-            strings::string_ids(dump, graph, name, &mut request.want);
+            strings::string_ids(dump, name, &mut request.want);
         }
     }
-    let shows = |section: Section| view.sections.has(section) && !view.focused();
-    let mut arrays = Vec::new();
-    // Hashes and boxed tallies the index pass took are used as they are; only a String's array past its
-    // limit is hashed by this read. `which` is 0 for the String hash, 1 for the grouping one.
-    let taken = |array: u32, which: usize| {
-        dump.array_hashes.as_ref()?.get(array).map(|pair| pair[which]).filter(|&hash| hash != 0)
-    };
-    if view.sections.needs_hashes() && !view.focused() {
-        request.hash = untaken(dump, strings.iter().map(|&(_, array)| array), |array| taken(array, 0));
-    }
-    if shows(Section::Arrays) {
-        arrays = heap.hashable_arrays(&strings);
-        request.content = untaken(dump, arrays.iter().copied(), |array| taken(array, 1));
-    }
-    if shows(Section::Boxed) && dump.boxed_values.is_none() {
-        request.boxed = heap
-            .boxed_classes()
-            .into_iter()
-            .map(|(class, id, offset, ty)| (id, (class, offset, ty)))
-            .collect();
-    }
-    let buffers = if shows(Section::Direct) { heap.direct_buffers() } else { Vec::new() };
+    let buffers = if shows(view, Section::Direct) { heap.direct_buffers() } else { Vec::new() };
     request.want.extend(heap.direct_wants(&buffers));
-    add_search(heap, &strings, &mut request, view.find.as_deref(), view.filter.as_deref())?;
+    add_search(heap, &mut request, view.find.as_deref(), view.filter.as_deref())?;
     let fetched = detail::fetch(source, dump, request)?;
 
     let names = dump
@@ -353,53 +384,25 @@ fn read_details(heap: &Heap, source: &Source, view: &View) -> Result<Details> {
         .iter()
         .map(|thread| {
             heap.field(thread.object, "name")
-                .and_then(|name| strings::string_text(dump, graph, &fetched, name))
+                .and_then(|name| strings::string_text(dump, &fetched, name))
                 .unwrap_or_default()
         })
         .collect();
-    let hash_of = |array: u32, which: usize| {
-        taken(array, which).or_else(|| fetched.hash_of(dump.objects.id(array as usize)))
-    };
     let mut inputs = Inputs::default();
-    if shows(Section::Strings) {
-        inputs.duplicates = Some(heap.duplicates(&strings, |array| hash_of(array, 0)));
+    if shows(view, Section::Boxed) {
+        inputs.boxed = heap.boxed();
     }
-    if shows(Section::Arrays) {
-        inputs.array_duplicates = Some(heap.array_duplicates(&arrays, |array| hash_of(array, 1)));
-    }
-    if shows(Section::Boxed) {
-        // The index pass's tallies when it took them, else this read's.
-        inputs.boxed = heap.boxed(dump.boxed_values.as_ref().unwrap_or(&fetched.boxed));
-    }
-    if shows(Section::Direct) {
+    if shows(view, Section::Direct) {
         inputs.direct = Some(heap.direct(&buffers, &fetched));
     }
-    Ok(Details { strings, fetched, names, inputs })
-}
-
-/// The ids of the arrays the index pass took no hash for, ascending, each once.
-fn untaken(
-    dump: &dump::Dump,
-    arrays: impl Iterator<Item = u32>,
-    taken: impl Fn(u32) -> Option<u64>,
-) -> Vec<u64> {
-    let mut ids: Vec<u64> =
-        arrays.filter(|&array| taken(array).is_none()).map(|array| dump.objects.id(array as usize)).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+    Ok(Details { fetched, names, inputs })
 }
 
 /// Add `--find` / `--where` to a request.
-fn add_search(
-    heap: &Heap,
-    strings: &[(u32, u32)],
-    request: &mut Request,
-    find: Option<&str>,
-    filter: Option<&str>,
-) -> Result<()> {
+fn add_search(heap: &Heap, request: &mut Request, find: Option<&str>, filter: Option<&str>) -> Result<()> {
     let dump = heap.dump;
     if let Some(text) = find {
+        let strings = strings::strings(dump);
         let ids = strings.iter().map(|&(_, array)| dump.objects.id(array as usize)).collect();
         request.search = Some((ids, strings::Needle::new(text)));
     }

@@ -1,5 +1,5 @@
-//! Pass three: the bytes behind the numbers. One read fetches the records the report prints, hashes
-//! arrays for duplicates, tallies boxed values and runs `--find` / `--where`.
+//! Pass three: the bytes behind the numbers. One read fetches the records the report prints, hashes the
+//! arrays the index pass left out, and runs `--find` / `--where`.
 
 use std::io;
 
@@ -31,12 +31,8 @@ pub struct Filter {
 pub struct Request {
     /// Record bodies to keep.
     pub want: Vec<u64>,
-    /// String arrays to hash; the report shows these hashes.
+    /// String arrays to hash.
     pub hash: Vec<u64>,
-    /// Other primitive arrays to hash, only to group equal ones.
-    pub content: Vec<u64>,
-    /// Boxed classes by id: `(class index, value offset, value type)`.
-    pub boxed: FastMap<u64, (u32, u32, Ty)>,
     /// String arrays to search, and the text.
     pub search: Option<(Vec<u64>, Needle)>,
     pub filter: Option<Filter>,
@@ -45,11 +41,9 @@ pub struct Request {
 #[derive(Default)]
 pub struct Fetched {
     pub raw: FastMap<u64, RawRecord>,
-    /// Sorted ids that were hashed, and their hashes (zero: not in the file).
+    /// Sorted ids that were hashed, and the hashes of each as [`ArrayHash`] has them (zero: not in the file).
     pub hashed: Vec<u64>,
-    pub hashes: Vec<u64>,
-    /// `(boxed class, value bits)` → instances.
-    pub boxed: FastMap<(u32, u64), u64>,
+    pub hashes: Vec<[u64; 2]>,
     /// String arrays that matched `--find`.
     pub found: Vec<u64>,
     /// Instances that matched `--where`.
@@ -57,8 +51,8 @@ pub struct Fetched {
 }
 
 impl Fetched {
-    pub fn hash_of(&self, id: u64) -> Option<u64> {
-        self.hashed.binary_search(&id).ok().map(|i| self.hashes[i]).filter(|&hash| hash != 0)
+    pub fn hashes_of(&self, id: u64) -> Option<[u64; 2]> {
+        self.hashed.binary_search(&id).ok().map(|i| self.hashes[i]).filter(|&hashes| hashes != [0; 2])
     }
 
     /// Fold a later read's bodies and hashes into this one, for the shell.
@@ -67,9 +61,6 @@ impl Fetched {
         if self.hashed.is_empty() {
             self.hashed = other.hashed;
             self.hashes = other.hashes;
-        }
-        for (key, count) in other.boxed {
-            *self.boxed.entry(key).or_default() += count;
         }
     }
 }
@@ -81,12 +72,12 @@ impl Request {
 
     /// Whether the read only keeps record bodies.
     fn records_only(&self) -> bool {
-        self.hash.is_empty() && self.content.is_empty() && self.by_id()
+        self.hash.is_empty() && self.by_id()
     }
 
     /// Whether every record the read needs is named by id, so only the pieces holding those ids are read.
     fn by_id(&self) -> bool {
-        self.boxed.is_empty() && self.search.is_none() && self.filter.is_none()
+        self.search.is_none() && self.filter.is_none()
     }
 }
 
@@ -96,7 +87,7 @@ pub fn fetch(source: &Source, dump: &Dump, mut request: Request) -> Result<Fetch
         return Ok(Fetched::default());
     }
     let searched = request.search.as_mut().map(|(ids, _)| ids);
-    for list in [&mut request.want, &mut request.hash, &mut request.content].into_iter().chain(searched) {
+    for list in [&mut request.want, &mut request.hash].into_iter().chain(searched) {
         list.sort_unstable();
         list.dedup();
     }
@@ -109,32 +100,22 @@ pub fn fetch(source: &Source, dump: &Dump, mut request: Request) -> Result<Fetch
         id_size: dump.header.id_size,
         want: Seeker::new(&request.want),
         hash: Seeker::new(&request.hash),
-        content: Seeker::new(&request.content),
         search: Seeker::new(request.search.as_ref().map_or(&[], |(ids, _)| ids)),
         raw: FastMap::default(),
         hashes: Vec::new(),
-        boxed: FastMap::default(),
         found: Vec::new(),
         matched: Vec::new(),
     })?;
-    let mut out =
-        Fetched { hashes: vec![0; request.hash.len() + request.content.len()], ..Fetched::default() };
+    let mut out = Fetched { hashes: vec![[0; 2]; request.hash.len()], ..Fetched::default() };
     for part in parts {
         out.raw.extend(part.raw);
         for (i, hash) in part.hashes {
             out.hashes[i] = hash;
         }
-        for (key, count) in part.boxed {
-            *out.boxed.entry(key).or_default() += count;
-        }
         out.found.extend(part.found);
         out.matched.extend(part.matched);
     }
-    // One table for both lists: a stable sort merges the two sorted runs.
-    let mut table: Vec<(u64, u64)> =
-        request.hash.into_iter().chain(request.content).zip(out.hashes).collect();
-    table.sort_by_key(|&(id, _)| id);
-    (out.hashed, out.hashes) = table.into_iter().unzip();
+    out.hashed = request.hash;
     Ok(out)
 }
 
@@ -150,7 +131,7 @@ fn pieces_for(source: &Source, dump: &Dump, request: &Request) -> Option<Vec<(u6
     };
     let mut ranges: Vec<(u64, u64)> = Vec::new();
     for piece in &dump.pieces {
-        if [&request.want, &request.hash, &request.content].into_iter().any(|ids| holds(ids, piece)) {
+        if [&request.want, &request.hash].into_iter().any(|ids| holds(ids, piece)) {
             match ranges.last_mut() {
                 Some((_, end)) if *end == piece.start => *end = piece.end,
                 _ => ranges.push((piece.start, piece.end)),
@@ -165,11 +146,9 @@ struct Fetcher<'a> {
     id_size: u32,
     want: Seeker<'a>,
     hash: Seeker<'a>,
-    content: Seeker<'a>,
     search: Seeker<'a>,
     raw: FastMap<u64, RawRecord>,
-    hashes: Vec<(usize, u64)>,
-    boxed: FastMap<(u32, u64), u64>,
+    hashes: Vec<(usize, [u64; 2])>,
     found: Vec<u64>,
     matched: Vec<u64>,
 }
@@ -205,23 +184,17 @@ impl<'a> Seeker<'a> {
 
 impl Sink for Fetcher<'_> {
     fn instance(&mut self, id: u64, class_id: u64, body: Body) -> io::Result<()> {
-        let boxed = self.request.boxed.get(&class_id).copied();
         let filter = self
             .request
             .filter
             .as_ref()
             .and_then(|filter| filter.classes.get(&class_id).map(|&field| (field, filter)));
         let wanted = self.want.find(id).is_some();
-        if !wanted && boxed.is_none() && filter.is_none() {
+        if !wanted && filter.is_none() {
             return Ok(());
         }
         let data = body.bytes()?;
         let id_size = self.id_size;
-        if let Some((class, value)) = boxed.and_then(|(class, offset, ty)| {
-            Some((class, Value::decode(ty, data.get(offset as usize..)?, id_size)?))
-        }) {
-            *self.boxed.entry((class, value.bits())).or_default() += 1;
-        }
         if let Some(((offset, ty), filter)) = filter {
             let value = data.get(offset as usize..).and_then(|bytes| Value::decode(ty, bytes, id_size));
             let hit = match value {
@@ -253,17 +226,15 @@ impl Sink for Fetcher<'_> {
 
     fn primitive_array(&mut self, id: u64, ty: Ty, len: u32, body: Body) -> io::Result<()> {
         let wanted = self.want.find(id).is_some();
-        let (hashed, content) = (self.hash.find(id), self.content.find(id));
+        let hashed = self.hash.find(id);
         let searched = self.search.find(id).is_some();
-        if !wanted && hashed.is_none() && content.is_none() && !searched {
+        if !wanted && hashed.is_none() && !searched {
             return Ok(());
         }
-        let (mut hash, mut data, mut whole) = (ArrayHash::new(), Vec::new(), Vec::new());
+        let (mut hash, mut data, mut whole) = (ArrayHash::new(ty, len, &body), Vec::new(), Vec::new());
         body.chunks(IO_BUFFER_SIZE, |chunk| {
             if hashed.is_some() {
                 hash.string(chunk);
-            }
-            if content.is_some() {
                 hash.content(chunk);
             }
             if wanted {
@@ -274,12 +245,8 @@ impl Sink for Fetcher<'_> {
             }
             Ok(())
         })?;
-        let [string_hash, content_hash] = hash.finish(len);
         if let Some(i) = hashed {
-            self.hashes.push((i, string_hash));
-        }
-        if let Some(i) = content {
-            self.hashes.push((self.request.hash.len() + i, content_hash));
+            self.hashes.push((i, hash.finish(len)));
         }
         if searched && self.request.search.as_ref().is_some_and(|(_, needle)| needle.matches(ty, &whole)) {
             self.found.push(id);
@@ -299,8 +266,15 @@ pub struct ArrayHash {
 }
 
 impl ArrayHash {
-    pub fn new() -> ArrayHash {
-        ArrayHash { string: FNV_OFFSET_BASIS, content: GOLDEN_RATIO }
+    pub fn new(ty: Ty, len: u32, body: &Body) -> ArrayHash {
+        let mut hash = ArrayHash { string: FNV_OFFSET_BASIS, content: GOLDEN_RATIO };
+        // Without its elements, which some writers leave out, an array is only like others of the same size.
+        if len > 0 && body.len() == 0 {
+            let element = [ty.size(8) as u8];
+            hash.string(&element);
+            hash.content(&element);
+        }
+        hash
     }
 
     pub fn string(&mut self, chunk: &[u8]) {
@@ -320,14 +294,26 @@ impl ArrayHash {
     }
 }
 
-/// Groups arrays by content, eight bytes a step through a folded 128-bit multiply. Only compared, so
-/// unlike the shown String hash it need not be FNV-1a.
-fn mix_words(mut hash: u64, bytes: &[u8]) -> u64 {
+/// Words hashed side by side in [`mix_words`], each lane its own chain of multiplies.
+const HASH_LANES: usize = 4;
+
+/// Groups arrays by content, eight bytes a step through a folded 128-bit multiply. The words go round
+/// [`HASH_LANES`] independent lanes, folded together at the end of the chunk, so the multiplies overlap.
+/// Only compared, so unlike the shown String hash it need not be FNV-1a.
+fn mix_words(hash: u64, bytes: &[u8]) -> u64 {
     let mix = |x: u64| {
         let product = u128::from(x) * u128::from(GOLDEN_RATIO);
         product as u64 ^ (product >> u64::BITS) as u64
     };
-    let (words, rest) = bytes.as_chunks::<8>();
+    let (rounds, rest) = bytes.as_chunks::<{ HASH_LANES * 8 }>();
+    let mut lanes: [u64; HASH_LANES] = std::array::from_fn(|lane| hash.rotate_left(lane as u32 * 16));
+    for round in rounds {
+        for (lane, &word) in lanes.iter_mut().zip(round.as_chunks::<8>().0) {
+            *lane = mix(*lane ^ u64::from_le_bytes(word));
+        }
+    }
+    let mut hash = lanes.into_iter().fold(hash, |folded, lane| mix(folded ^ lane));
+    let (words, rest) = rest.as_chunks::<8>();
     for &word in words {
         hash = mix(hash ^ u64::from_le_bytes(word));
     }

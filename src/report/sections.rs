@@ -132,8 +132,7 @@ impl Render<'_, '_> {
                 self.dim(&format!("← {} in {thread}", self.key_text(local.key)))
             );
         }
-        let shared: Vec<_> =
-            locals.by_key.iter().filter(|&&(_, count, _)| count > 1).take(self.top()).collect();
+        let shared: Vec<_> = locals.shared(self.top()).collect();
         if !shared.is_empty() {
             self.dim_line(out, "per key, across threads");
             for &(key, count, retained) in shared {
@@ -207,14 +206,14 @@ impl Render<'_, '_> {
 
     pub(super) fn duplicates(&self, out: &mut String) {
         let Some(duplicates) = &self.plan.inputs.duplicates else { return };
-        if duplicates.groups.is_empty() {
+        if duplicates.repeated == 0 {
             return;
         }
         let note = format!(
             "{} wasted in {} groups | {} strings, {} distinct",
             human_bytes(duplicates.wasted as f64),
-            commas(duplicates.groups.len() as u64),
-            commas(duplicates.strings),
+            commas(duplicates.repeated),
+            commas(duplicates.arrays),
             commas(duplicates.distinct)
         );
         self.section(out, "duplicate strings", &note);
@@ -232,13 +231,13 @@ impl Render<'_, '_> {
 
     pub(super) fn arrays(&self, out: &mut String) {
         let Some(arrays) = &self.plan.inputs.array_duplicates else { return };
-        if arrays.groups.is_empty() {
+        if arrays.repeated == 0 {
             return;
         }
         let note = format!(
             "{} wasted in {} groups | {} arrays of {MIN_ARRAY_DATA_BYTES}+ bytes, {} distinct",
             human_bytes(arrays.wasted as f64),
-            commas(arrays.groups.len() as u64),
+            commas(arrays.repeated),
             commas(arrays.arrays),
             commas(arrays.distinct)
         );

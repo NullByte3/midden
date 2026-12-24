@@ -1,8 +1,11 @@
 //! Collection sizing: entries against capacity for the JDK collections, sparse arrays,
 //! empty collections and hash collisions, plus the key/value walk the inspector uses.
 
+use std::collections::HashSet;
+
 use super::{Heap, Objects};
-use crate::dump::{Dump, Kind, NONE};
+use crate::blocks::{self, Block};
+use crate::dump::{Dump, FastMap, NONE};
 use crate::graph::ARRAY_ELEMENT;
 use crate::parallel;
 
@@ -117,6 +120,16 @@ pub struct Collections {
     pub empty: Objects,
 }
 
+/// The object arrays of one block, by place: their lengths and how many elements are set.
+#[derive(Default)]
+struct Arrays {
+    first: u32,
+    sizes: Vec<(u32, u32)>,
+}
+
+/// What [`Arrays`] has for an object that is no object array.
+const NO_ARRAY: (u32, u32) = (0, u32::MAX);
+
 const MAX_STEPS: usize = 1 << 24;
 /// Wrappers (a `HashSet` over its `HashMap` and the like) followed to the collection inside.
 const MAX_DELEGATE_DEPTH: usize = 4;
@@ -146,65 +159,65 @@ impl Heap<'_> {
 
     /// A collection another one wraps (a `HashSet`'s map): counted under the wrapper.
     fn wrapped(&self, collection: u32) -> bool {
-        let dominator = self.dominators.idom[collection as usize];
+        let dominator = self.dominator(collection);
         dominator != self.graph.root
-            && matches!(self.shape_of(dominator), Some(Shape::Delegate(field)) if self.graph.field(dominator, field) == Some(collection))
+            && matches!(self.shape_of(dominator), Some(Shape::Delegate(field)) if self.dump.objects.field(dominator, field) == Some(collection))
     }
 
     pub fn measure(&self, collection: u32) -> Option<CollectionStats> {
-        self.measure_depth(collection, 0)
+        self.measure_with(collection, &Arrays::default(), 0)
     }
 
-    fn measure_depth(&self, collection: u32, depth: usize) -> Option<CollectionStats> {
-        let graph = self.graph;
+    /// The length of an array and how many of its elements are set. `arrays` has those of one block at hand.
+    fn array_size(&self, array: u32, arrays: &Arrays) -> (u64, u64) {
+        let at_hand = arrays.sizes.get(array.wrapping_sub(arrays.first) as usize).copied();
+        let (len, set) = at_hand.filter(|&size| size != NO_ARRAY).unwrap_or_else(|| {
+            let objects = &self.dump.objects;
+            (objects.get(array as usize).len, objects.degree(array) as u32)
+        });
+        (u64::from(len), u64::from(set))
+    }
+
+    fn measure_with(&self, collection: u32, arrays: &Arrays, depth: usize) -> Option<CollectionStats> {
+        let objects = &self.dump.objects;
         let mut stats = CollectionStats { backing: NONE, ..CollectionStats::default() };
-        let mut nodes = 0u64;
-        let mut count = |_| {
-            nodes += 1;
-            true
-        };
         match self.shape_of(collection)? {
             Shape::Array(field) => {
-                let array = graph.field(collection, field)?;
-                stats.backing = array;
-                stats.capacity = u64::from(self.dump.objects.get(array as usize).len);
-                stats.entries = graph.edges(array).len() as u64;
+                stats.backing = objects.field(collection, field)?;
+                (stats.capacity, stats.entries) = self.array_size(stats.backing, arrays);
             }
             Shape::Identity(field) => {
-                let array = graph.field(collection, field)?;
+                let array = objects.field(collection, field)?;
                 stats.backing = array;
-                stats.capacity = u64::from(self.dump.objects.get(array as usize).len) / 2;
-                stats.entries = graph
+                stats.capacity = self.array_size(array, arrays).0 / 2;
+                stats.entries = objects
                     .edges(array)
-                    .labels()
-                    .filter(|label| (label & !ARRAY_ELEMENT).is_multiple_of(2))
+                    .filter(|(_, label)| (label & !ARRAY_ELEMENT).is_multiple_of(2))
                     .count() as u64;
             }
             Shape::Hash { table, next } => {
-                let Some(buckets) = graph.field(collection, table) else { return Some(stats) };
+                let Some(buckets) = objects.field(collection, table) else { return Some(stats) };
                 stats.backing = buckets;
-                stats.capacity = u64::from(self.dump.objects.get(buckets as usize).len);
-                stats.used_buckets = graph.edges(buckets).len() as u64;
-                self.hash_nodes(buckets, next, &mut count);
-                stats.entries = nodes;
+                (stats.capacity, stats.used_buckets) = self.array_size(buckets, arrays);
+                stats.entries = self.count_hash_nodes(buckets, next);
             }
             Shape::Tree { root, left, right } => {
-                if let Some(root_node) = graph.field(collection, root) {
-                    self.tree_nodes(root_node, left, right, &mut count);
-                }
-                (stats.entries, stats.capacity) = (nodes, nodes);
+                let nodes =
+                    objects.field(collection, root).map(|root| self.count_tree_nodes(root, left, right));
+                stats.entries = nodes.unwrap_or(0);
+                stats.capacity = stats.entries;
             }
             Shape::Linked { head, next } => {
-                if let Some(head_node) = graph.field(collection, head) {
-                    self.chain(head_node, next, &mut count);
-                }
-                (stats.entries, stats.capacity) = (nodes, nodes);
+                let queue = self.labels.get("queue");
+                let nodes = objects.field(collection, head).map(|head| self.count_chain(head, next, queue));
+                stats.entries = nodes.unwrap_or(0);
+                stats.capacity = stats.entries;
             }
             Shape::Delegate(field) => {
                 if depth > MAX_DELEGATE_DEPTH {
                     return None;
                 }
-                return self.measure_depth(graph.field(collection, field)?, depth + 1);
+                return self.measure_with(objects.field(collection, field)?, arrays, depth + 1);
             }
         }
         Some(stats)
@@ -212,23 +225,24 @@ impl Heap<'_> {
 
     /// Visit each `(key, value)` until `f` returns false.
     fn walk(&self, collection: u32, depth: usize, f: &mut dyn FnMut(Option<u32>, u32) -> bool) {
-        let graph = self.graph;
+        let objects = &self.dump.objects;
         let (key, item) = (self.labels.get("key"), self.labels.get("item"));
         // HashMap nodes call it `value`, ConcurrentHashMap nodes `val`.
-        let value_of = |node: u32| ["value", "val"].iter().find_map(|name| self.field(node, name));
+        let values = [self.labels.get("value"), self.labels.get("val")];
+        let value_of = |node: u32| values.iter().flatten().find_map(|&label| objects.field(node, label));
         let Some(shape) = self.shape_of(collection) else { return };
         match shape {
             Shape::Array(field) | Shape::Identity(field) => {
-                let Some(array) = graph.field(collection, field) else { return };
+                let Some(array) = objects.field(collection, field) else { return };
                 if matches!(shape, Shape::Array(_)) {
-                    for element in graph.edges(array).targets() {
+                    for (element, _) in objects.edges(array) {
                         if !f(None, element) {
                             return;
                         }
                     }
                 } else {
                     let mut pending: Option<u32> = None;
-                    for (element, label) in graph.edges(array).iter() {
+                    for (element, label) in objects.edges(array) {
                         if (label & !ARRAY_ELEMENT).is_multiple_of(2) {
                             pending = Some(element);
                         } else if !f(pending.take(), element) {
@@ -238,60 +252,206 @@ impl Heap<'_> {
                 }
             }
             Shape::Hash { table, next } => {
-                let Some(buckets) = graph.field(collection, table) else { return };
-                self.hash_nodes(buckets, next, &mut |node| {
-                    let node_key =
-                        key.and_then(|label| graph.field(node, label)).or_else(|| self.referent_of(node));
-                    value_of(node).is_none_or(|value| f(node_key, value))
-                });
+                let Some(buckets) = objects.field(collection, table) else { return };
+                let key_of = |node: u32| {
+                    key.and_then(|label| objects.field(node, label)).or_else(|| self.referent_of(node))
+                };
+                let entry_of = |node: u32| value_of(node).map(|value| (key_of(node), value));
+                for start in self.chain_starts(buckets) {
+                    if !self.chain_entries(start, next, entry_of, f) {
+                        return;
+                    }
+                }
             }
             Shape::Tree { root, left, right } => {
-                let Some(root_node) = graph.field(collection, root) else { return };
-                self.tree_nodes(root_node, left, right, &mut |node| {
-                    value_of(node)
-                        .is_none_or(|value| f(key.and_then(|label| graph.field(node, label)), value))
-                });
+                let Some(root_node) = objects.field(collection, root) else { return };
+                let entry_of = |node: u32| {
+                    value_of(node).map(|value| (key.and_then(|label| objects.field(node, label)), value))
+                };
+                self.tree_entries(root_node, [right, left], entry_of, f);
             }
             Shape::Linked { head, next } => {
-                let Some(head_node) = graph.field(collection, head) else { return };
-                self.chain(head_node, next, &mut |node| {
-                    item.and_then(|label| graph.field(node, label)).is_none_or(|value| f(None, value))
-                });
+                let Some(head_node) = objects.field(collection, head) else { return };
+                let entry_of =
+                    |node: u32| item.and_then(|label| objects.field(node, label)).map(|value| (None, value));
+                self.chain_entries(head_node, next, entry_of, f);
             }
             Shape::Delegate(field) => {
-                if let Some(inner) = graph.field(collection, field).filter(|_| depth <= MAX_DELEGATE_DEPTH) {
+                if let Some(inner) = objects.field(collection, field).filter(|_| depth <= MAX_DELEGATE_DEPTH)
+                {
                     self.walk(inner, depth + 1, f);
                 }
             }
         }
     }
 
-    /// Every node off a hash table: bucket heads, their `next` chains, tree bins via `first`.
-    fn hash_nodes(&self, table: u32, next: u32, f: &mut dyn FnMut(u32) -> bool) -> bool {
-        let graph = self.graph;
-        let first = self.labels.get("first");
-        for head in graph.edges(table).targets() {
-            let start = first.and_then(|label| graph.field(head, label)).unwrap_or(head);
-            if !self.chain(start, next, f) {
-                return false;
+    /// The nodes of a hash table's buckets, chained by `next`.
+    fn count_hash_nodes(&self, table: u32, next: u32) -> u64 {
+        let objects = &self.dump.objects;
+        let (first, queue) = (self.labels.get("first"), self.labels.get("queue"));
+        // Most buckets have one node, whose shape says that nothing comes after it.
+        let alone = self.alone.get_or_init(|| {
+            let alone = |shape: &blocks::Shape| {
+                let labels = objects.shapes().labels_in_order(shape);
+                let is_chained = |label: u32| label == next || Some(label) == first;
+                labels.is_some_and(|(written, after)| !written.chain(after).any(is_chained))
+            };
+            (next, objects.shapes().list().iter().map(alone).collect())
+        });
+        let count = |(head, _)| {
+            if alone.0 == next && objects.shape_id(head).is_some_and(|shape| alone.1[shape as usize]) {
+                return 1;
             }
+            let start = first.and_then(|label| objects.field(head, label)).unwrap_or(head);
+            self.count_chain(start, next, queue)
+        };
+        let edges = objects.edges(table);
+        if !edges.are_many() {
+            return edges.map(count).sum();
         }
-        true
+        // A leaked table can have many millions of buckets.
+        parallel::items(&edges.parts(), |edges| edges.clone().map(count).sum::<u64>()).into_iter().sum()
     }
 
-    /// Follow `next` from `node`, bounded against corrupt cycles. A `WeakHashMap` entry is also
-    /// a Reference whose own `next`, after `queue`, is its queue link, not the chain.
-    fn chain(&self, mut node: u32, next: u32, f: &mut dyn FnMut(u32) -> bool) -> bool {
-        let queue = self.labels.get("queue");
+    /// The nodes [`Heap::chain_until`] visits when nothing stops it. A chain longer than the dump has objects
+    /// goes round in a circle, up to the limit.
+    fn count_chain(&self, node: u32, next: u32, queue: Option<u32>) -> u64 {
+        let (mut nodes, most) = (0, self.dump.objects.len().min(MAX_STEPS));
+        let ended = self.chain_until(node, next, queue, &mut |_| {
+            nodes += 1;
+            nodes <= most
+        });
+        if ended { nodes as u64 } else { MAX_STEPS as u64 }
+    }
+
+    /// The nodes [`Heap::tree_nodes`] visits when nothing stops it.
+    fn count_tree_nodes(&self, root: u32, left: u32, right: u32) -> u64 {
+        let (mut nodes, most) = (0, self.dump.objects.len());
+        self.tree_nodes(root, left, right, &mut |_| {
+            nodes += 1;
+            nodes <= most
+        });
+        if nodes <= most {
+            return nodes as u64;
+        }
+        // More nodes than objects: some are met again, and when one is under itself there is no end.
+        if self.tree_loops(root, left, right) {
+            return MAX_STEPS as u64;
+        }
+        nodes = 0;
+        self.tree_nodes(root, left, right, &mut |_| {
+            nodes += 1;
+            true
+        });
+        nodes as u64
+    }
+
+    /// Whether some node of a corrupt tree is under itself.
+    fn tree_loops(&self, root: u32, left: u32, right: u32) -> bool {
+        let objects = &self.dump.objects;
+        // Nodes done with, and open ones.
+        let mut state: FastMap<u32, bool> = FastMap::default();
+        let mut stack = vec![(root, false)];
+        while let Some((node, done)) = stack.pop() {
+            if done {
+                state.insert(node, true);
+                continue;
+            }
+            match state.get(&node) {
+                Some(true) => continue,
+                Some(false) => return true,
+                None => {}
+            }
+            state.insert(node, false);
+            stack.push((node, true));
+            stack.extend([left, right].iter().filter_map(|&side| Some((objects.field(node, side)?, false))));
+        }
+        false
+    }
+
+    /// The first node of each bucket of a hash table, the ones of tree bins via `first`.
+    fn chain_starts(&self, table: u32) -> impl Iterator<Item = u32> + '_ {
+        let (objects, first) = (&self.dump.objects, self.labels.get("first"));
+        let start = move |head| first.and_then(|label| objects.field(head, label)).unwrap_or(head);
+        objects.edges(table).map(move |(head, _)| start(head))
+    }
+
+    /// Hand the entries of a chain's nodes to `f` until that returns false; whether it never did.
+    fn chain_entries(
+        &self,
+        start: u32,
+        next: u32,
+        entry_of: impl Fn(u32) -> Option<(Option<u32>, u32)>,
+        f: &mut dyn FnMut(Option<u32>, u32) -> bool,
+    ) -> bool {
+        // More nodes without an entry in a row than there are objects: a corrupt chain goes round in a circle
+        // that has none.
+        let (mut without, most) = (0, self.dump.objects.len());
+        let ended = self.chain_until(start, next, self.labels.get("queue"), &mut |node| {
+            if let Some((key, value)) = entry_of(node) {
+                without = 0;
+                return f(key, value);
+            }
+            without += 1;
+            without <= most
+        });
+        ended || without > most
+    }
+
+    /// Hand the entries of a tree's nodes to `f`, the left side first, until that returns false.
+    fn tree_entries(
+        &self,
+        root: u32,
+        sides: [u32; 2],
+        entry_of: impl Fn(u32) -> Option<(Option<u32>, u32)>,
+        f: &mut dyn FnMut(Option<u32>, u32) -> bool,
+    ) {
+        let objects = &self.dump.objects;
+        let under = |node: u32| sides.into_iter().filter_map(move |side| objects.field(node, side));
+        let (mut stack, mut without) = (vec![root], 0);
+        for _ in 0..MAX_STEPS {
+            let Some(node) = stack.pop() else { return };
+            match entry_of(node) {
+                Some((key, value)) if !f(key, value) => return,
+                Some(_) => without = 0,
+                None => without += 1,
+            }
+            stack.extend(under(node));
+            if without <= objects.len() {
+                continue;
+            }
+            // A corrupt tree that goes round in a circle: look whether any entry is still to come.
+            without = 0;
+            let (mut open, mut seen, mut coming) = (stack.clone(), HashSet::new(), false);
+            while let Some(node) = open.pop().filter(|_| !coming) {
+                if seen.insert(node) {
+                    coming = entry_of(node).is_some();
+                    open.extend(under(node));
+                }
+            }
+            if !coming {
+                return;
+            }
+        }
+    }
+
+    /// Follow `next` from `node` until `f` returns false, bounded against corrupt cycles; whether it never
+    /// did. A `WeakHashMap` entry is also a Reference whose own `next`, after `queue`, is its queue link, not
+    /// the chain.
+    fn chain_until(
+        &self,
+        mut node: u32,
+        next: u32,
+        queue: Option<u32>,
+        f: &mut dyn FnMut(u32) -> bool,
+    ) -> bool {
         for _ in 0..MAX_STEPS {
             if !f(node) {
                 return false;
             }
-            let reference = self.dump.class_of(node).ref_kind.is_some();
-            let mut own =
-                self.graph.edges(node).iter().take_while(|&(_, label)| !reference || Some(label) != queue);
-            match own.find(|&(_, label)| label == next) {
-                Some((target, _)) => node = target,
+            let until = queue.filter(|_| self.dump.class_of(node).ref_kind.is_some());
+            match self.dump.objects.field_before(node, next, until) {
+                Some(target) => node = target,
                 None => return true,
             }
         }
@@ -299,7 +459,7 @@ impl Heap<'_> {
     }
 
     fn tree_nodes(&self, root: u32, left: u32, right: u32, f: &mut dyn FnMut(u32) -> bool) {
-        let graph = self.graph;
+        let objects = &self.dump.objects;
         let mut stack = vec![root];
         let mut steps = 0;
         while let Some(node) = stack.pop() {
@@ -307,15 +467,20 @@ impl Heap<'_> {
             if steps > MAX_STEPS || !f(node) {
                 return;
             }
-            stack.extend(graph.field(node, right));
-            stack.extend(graph.field(node, left));
+            stack.extend(objects.field(node, right));
+            stack.extend(objects.field(node, left));
         }
     }
 
     /// Measure every reachable collection and under-filled array.
     pub fn collections(&self) -> Collections {
         let class_count = self.dump.classes.len();
-        let parts = parallel::ranges(self.dump.objects.len(), |lo, hi| self.collections_in(lo, hi));
+        let parts = self.dump.objects.each_block(Arrays::default, |arrays, at, block| {
+            let mut part = Collections::default();
+            self.sparse_arrays(at, block, arrays, &mut part.sparse);
+            self.collections_in(at, block, arrays, &mut part);
+            part
+        });
         let mut rows: Vec<Option<CollectionRow>> = (0..class_count).map(|_| None).collect();
         let mut out = Collections::default();
         for part in parts {
@@ -338,32 +503,30 @@ impl Heap<'_> {
         out.rows.sort_by(|a, b| {
             b.wasted.cmp(&a.wasted).then(b.instances.cmp(&a.instances)).then(a.class.cmp(&b.class))
         });
-        trim(&mut out.sparse, |sparse| sparse.wasted);
-        trim(&mut out.colliding, |(_, stats)| stats.entries - stats.used_buckets);
+        self.trim(&mut out.sparse, |sparse| (sparse.wasted, sparse.object));
+        self.trim(&mut out.colliding, |&(object, stats)| (stats.entries - stats.used_buckets, object));
         out
     }
 
-    /// One worker's share of `collections`: the objects `lo..hi`.
-    fn collections_in(&self, lo: usize, hi: usize) -> Collections {
+    /// One block's share of `collections`.
+    fn collections_in(&self, at: usize, block: &Block, arrays: &Arrays, part: &mut Collections) {
         let dump = self.dump;
         let ref_size = u64::from(dump.sizing.ref_size);
-        let mut rows: Vec<Option<CollectionRow>> = (0..dump.classes.len()).map(|_| None).collect();
-        let mut part = Collections::default();
-        for object in lo as u32..hi as u32 {
-            if !self.reachable(object) {
-                continue;
-            }
-            let record = dump.objects.get(object as usize);
-            if record.kind == Kind::ObjectArray {
-                part.sparse.extend(self.sparse_array(object, ref_size));
-                continue;
-            }
-            let Some(stats) = self.measure(object) else { continue };
+        let mut rows: FastMap<u32, CollectionRow> = FastMap::default();
+        let mut found = Vec::new();
+        let is_collection =
+            |shape: &blocks::Shape| !shape.is_array() && self.shapes[shape.class as usize].is_some();
+        block.places_of(dump.objects.shapes(), is_collection, |place| found.push(place));
+        for object in
+            found.iter().filter(|&&place| self.dominators.is_live(at, place)).map(|place| block.first + place)
+        {
+            let class = self.class(object);
+            let Some(stats) = self.measure_with(object, arrays, 0) else { continue };
             if self.wrapped(object) {
                 continue;
             }
-            let row = rows[record.class as usize]
-                .get_or_insert(CollectionRow { class: record.class, ..CollectionRow::default() });
+            let row =
+                rows.entry(class).or_insert_with(|| CollectionRow { class, ..CollectionRow::default() });
             let used =
                 if stats.used_buckets > 0 { stats.used_buckets } else { stats.entries.min(stats.capacity) };
             let wasted = (stats.capacity - used) * ref_size;
@@ -377,7 +540,7 @@ impl Heap<'_> {
             if stats.entries == 0 {
                 row.empty += 1;
                 part.empty.count += 1;
-                let private = stats.backing != NONE && self.dominators.idom[stats.backing as usize] == object;
+                let private = stats.backing != NONE && self.dominator(stats.backing) == object;
                 part.empty.bytes +=
                     self.shallow(object) + if private { self.shallow(stats.backing) } else { 0 };
             }
@@ -391,33 +554,42 @@ impl Heap<'_> {
                 part.colliding.push((object, stats));
             }
         }
-        part.rows = rows.into_iter().flatten().collect();
-        trim(&mut part.sparse, |sparse| sparse.wasted);
-        trim(&mut part.colliding, |(_, stats)| stats.entries - stats.used_buckets);
-        part
+        part.rows = rows.into_values().collect();
+        self.trim(&mut part.sparse, |sparse| (sparse.wasted, sparse.object));
+        self.trim(&mut part.colliding, |&(object, stats)| (stats.entries - stats.used_buckets, object));
     }
 
-    /// A big plain object array, owned by no collection, under half filled.
-    fn sparse_array(&self, object: u32, ref_size: u64) -> Option<Sparse> {
-        let record = self.dump.objects.get(object as usize);
-        let filled = self.graph.edges(object).len() as u64;
-        let idom = self.dominators.idom[object as usize];
-        let backs_collection = idom != self.graph.root && self.shape_of(idom).is_some();
-        if record.len < SPARSE_ARRAY_MIN_LEN || filled * 2 >= u64::from(record.len) || backs_collection {
-            return None;
-        }
-        let stats = CollectionStats {
-            entries: filled,
-            capacity: u64::from(record.len),
-            used_buckets: 0,
-            backing: NONE,
-        };
-        Some(Sparse { object, stats, wasted: (stats.capacity - filled) * ref_size })
+    /// Note the sizes of a block's object arrays, and list the big plain ones, owned by no collection, that
+    /// are under half filled.
+    fn sparse_arrays(&self, at: usize, block: &Block, arrays: &mut Arrays, sparse: &mut Vec<Sparse>) {
+        let shapes = self.dump.objects.shapes();
+        arrays.first = block.first;
+        arrays.sizes.clear();
+        arrays.sizes.resize(block.len(), NO_ARRAY);
+        block.each_array(shapes, |place, len, set| {
+            let set = if block.gone() == 0 { set } else { block.degree(shapes, place) as u32 };
+            arrays.sizes[place as usize] = (len, set);
+            if len < SPARSE_ARRAY_MIN_LEN || u64::from(set) * 2 >= u64::from(len) {
+                return;
+            }
+            let dominator = self.dominators.above_in(at, block.first, block.first + place);
+            let backs_collection = dominator < self.graph.root && self.shape_of(dominator).is_some();
+            if dominator == NONE || backs_collection {
+                return;
+            }
+            let (capacity, entries) = (u64::from(len), u64::from(set));
+            let wasted = (capacity - entries) * u64::from(self.dump.sizing.ref_size);
+            let stats = CollectionStats { entries, capacity, used_buckets: 0, backing: NONE };
+            sparse.push(Sparse { object: block.first + place, stats, wasted });
+        });
     }
-}
 
-/// Keep the `MAX_LISTED` largest by `key`.
-fn trim<T>(items: &mut Vec<T>, key: impl Fn(&T) -> u64) {
-    items.sort_by_key(|item| std::cmp::Reverse(key(item)));
-    items.truncate(MAX_LISTED);
+    /// Keep the `MAX_LISTED` largest by the count in `key`, then by the id of the object with it.
+    fn trim<T>(&self, items: &mut Vec<T>, key: impl Fn(&T) -> (u64, u32)) {
+        items.sort_by(|a, b| {
+            let ((count_a, a), (count_b, b)) = (key(a), key(b));
+            count_b.cmp(&count_a).then_with(|| self.dump.objects.order(a, b))
+        });
+        items.truncate(MAX_LISTED);
+    }
 }

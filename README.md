@@ -57,49 +57,59 @@ boxed, references, garbage, system, direct and baseline. Pick them with `--only`
 - Sizes follow MAT by default. `--sizes compressed` gives HotSpot's compressed-oops footprint.
 - The first run caches the index in `<dump>.midden/`, so later runs start at the report. Turn it off
   with `--no-cache`.
-- Expect about 90 bytes of RAM per object. The dump itself is streamed.
+- Expect 10 to 15 bytes of RAM per object, plus a few megabytes per thread, and up to 50 when nearly every
+  object is referenced from all over the heap. The dump itself is streamed.
 
 ## Benchmark
 
-midden 0.2.0 compared with Eclipse MAT 1.17, JProfiler 16.2.1 and the VisualVM 2.2.2 heap engine,
-run on 8 CPUs with 4 GiB of memory. Each dump was in the page cache before its runs,
-and the tables show the best of 2 or 3 runs. The other tools were measured alongside midden 0.1.0 on the
-same machine.
+midden compared with Eclipse MAT 1.17, both on the same 8 CPUs of a Ryzen 9 7945HX. Each dump was in the page
+cache before its runs, and the tables show the best of 2 or 3 runs. MAT had a heap of 3 GB, and of 12 GB for
+the 5.6 GB dump. That one comes from a real server, the others are generated: `mixed` has maps, lists,
+strings and buffers like a server, `arrays` only primitive arrays, `chain` is one linked list, and in `random`
+every object references three others anywhere in the heap.
 
 ### Cold first run
 
-Time from start to a finished result, with no index or cache on disk. MAT is parse plus Leak
-Suspects. JProfiler is `jpanalyze -retained=true`, which builds the index its GUI opens but writes no report.
+Time from start to a finished result, with no index or cache on disk. MAT is parse plus Leak Suspects.
 
-| Dump | Objects | midden | midden, 1 thread | MAT | JProfiler | VisualVM |
-|---|---:|---:|---:|---:|---:|---:|
-| Paper server, 938 MB | 11.2 M | **1.30 seconds** | 3.53 seconds | 20.95 seconds | 12.05 seconds | 55.8 seconds |
-| mixed-small, 414 MB | 4.1 M | **0.40 seconds** | 1.11 seconds | 7.09 seconds | 4.11 seconds | 772 seconds |
-| mixed-1g, 1.2 GB | 11.8 M | **1.10 seconds** | 3.78 seconds | 17.15 seconds | 10.25 seconds | over 1,800 seconds, stopped |
-| arrays-1g, 1.2 GB | 37 k | **0.08 seconds** | 0.26 seconds | 1.84 seconds | 0.97 seconds | 0.37 seconds |
-| chain-8m, 429 MB | 8.0 M | **0.85 seconds** | 1.64 seconds | 12.26 seconds | 7.01 seconds | 23.8 seconds |
-| small-20m, 945 MB | 19.2 M | **5.85 seconds** | 14.71 seconds | 45.71 seconds | 33.46 seconds | 334 seconds |
+| Dump | Objects | midden | midden, 1 thread | MAT |
+|---|---:|---:|---:|---:|
+| Java server, 5.6 GB | 71 M | **2.50 seconds** | 13.46 seconds | 97.51 seconds |
+| mixed, 698 MB | 11.9 M | **0.52 seconds** | 2.07 seconds | 16.39 seconds |
+| mixed, 217 MB | 3.7 M | **0.19 seconds** | 0.59 seconds | 6.45 seconds |
+| arrays, 1.0 GB | 83 k | **0.10 seconds** | 0.21 seconds | 1.87 seconds |
+| chain, 430 MB | 8.0 M | **0.65 seconds** | 1.17 seconds | 11.29 seconds |
+| random, 947 MB | 19.2 M | **6.02 seconds** | 34.20 seconds | 71.94 seconds |
 
-midden was 8 to 23 times faster than MAT and 6 to 12 times faster than JProfiler, and it was faster on a
-single thread than either of them on eight. MAT's full three-report run (suspects, overview and top
-components) took 26 to 38 seconds on Paper.
+midden was 12 to 39 times faster than MAT, and faster on a single thread than MAT on eight.
 
 ### Reopening an indexed dump
 
-| Dump | midden | MAT | JProfiler |
-|---|---:|---:|---:|
-| Paper | **1.06 seconds** | 30.59 seconds | 1.54 seconds |
-| small-20m | 5.49 seconds | 18.80 seconds | **3.94 seconds** |
+| Dump | midden | MAT |
+|---|---:|---:|
+| Java server, 5.6 GB | **1.86 seconds** | 14.11 seconds |
+| mixed, 698 MB | **0.48 seconds** | 4.56 seconds |
+| mixed, 217 MB | **0.15 seconds** | 2.46 seconds |
+| arrays, 1.0 GB | **0.06 seconds** | 1.41 seconds |
+| chain, 430 MB | **0.61 seconds** | 4.52 seconds |
+| random, 947 MB | **5.55 seconds** | 11.74 seconds |
 
-JProfiler reopens small-20m faster because its analysis stores the dominator tree. midden's cache only
-stores the parse, so it saves 0.2 to 0.4 seconds.
+midden's cache only stores the parse, so it saves the reading and not the analysis.
 
 ### Memory
 
-Peak RSS on Paper: midden 0.6 GB, JProfiler 1.3 GB, MAT 2.1 to 3.3 GB (at its 3 GB heap), VisualVM 3.5 GB.
+Peak RSS of a cold first run. MAT's follows from the heap it is given.
+
+| Dump | midden | MAT |
+|---|---:|---:|
+| Java server, 5.6 GB | **0.6 GB** | 12.7 GB |
+| mixed, 698 MB | **0.2 GB** | 2.1 GB |
+| random, 947 MB | **0.9 GB** | 3.4 GB |
 
 
 ### Features
+
+The other tools are MAT 1.17, JProfiler 16.2.1 and VisualVM 2.2.2.
 
 | | midden | MAT | JProfiler | VisualVM |
 |---|---|---|---|---|

@@ -17,6 +17,10 @@ pub enum SizeMode {
     Auto,
 }
 
+impl SizeMode {
+    pub const ALL: [SizeMode; 4] = [SizeMode::Mat, SizeMode::Compressed, SizeMode::Full, SizeMode::Auto];
+}
+
 /// Resolved byte costs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sizing {

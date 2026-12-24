@@ -1,38 +1,37 @@
 //! Wasted copies: Strings with equal contents, primitive arrays with equal
 //! contents, and boxed primitives holding the same value.
 
-use super::Heap;
-use crate::dump::{self, Class, FastMap, Kind};
-use crate::hprof::Ty;
-use crate::parallel;
-use crate::store::Bits;
+use std::sync::atomic::Ordering::Relaxed;
 
-/// Strings sharing one content.
+use super::Heap;
+use crate::blocks::Shape;
+use crate::boxed::Tally;
+use crate::classes::Classes;
+use crate::dom::DominatorTree;
+use crate::dump::{self, ArrayHashes, BlockHashes, Dump};
+use crate::hprof::Ty;
+use crate::objects::Objects;
+use crate::parallel::{self, Lists};
+use crate::store::Bits;
+use crate::strings::string_array;
+
+/// Primitive arrays sharing one content.
 pub struct DuplicateGroup {
-    pub string: u32,
+    /// The first of them, and its String when they are the arrays of Strings.
     pub array: u32,
+    pub string: u32,
     pub hash: u64,
     pub count: u64,
     pub wasted: u64,
 }
 
 pub struct Duplicates {
+    /// The groups that waste most, as many as were asked for, and how many there are.
     pub groups: Vec<DuplicateGroup>,
+    pub repeated: u64,
+    /// The bytes all of them waste.
     pub wasted: u64,
-    pub strings: u64,
-    pub distinct: u64,
-}
-
-/// Primitive arrays sharing one content.
-pub struct ArrayGroup {
-    pub array: u32,
-    pub count: u64,
-    pub wasted: u64,
-}
-
-pub struct ArrayDuplicates {
-    pub groups: Vec<ArrayGroup>,
-    pub wasted: u64,
+    /// Arrays in all, and different contents.
     pub arrays: u64,
     pub distinct: u64,
 }
@@ -49,9 +48,8 @@ pub struct BoxedRow {
 
 /// Primitive arrays with less data than this are not hashed for duplicates.
 pub const MIN_ARRAY_DATA_BYTES: u32 = 16;
-
-/// The most repeated values kept per boxed class.
-const BOXED_TOP: usize = 5;
+/// Data that never comes to [`MIN_ARRAY_DATA_BYTES`] with the padding of any size convention.
+pub const MAX_UNHASHED_BYTES: u64 = 8;
 
 const BOXED: [(&str, Ty); 8] = [
     ("java.lang.Integer", Ty::Int),
@@ -65,185 +63,219 @@ const BOXED: [(&str, Ty); 8] = [
 ];
 
 /// The boxed classes among `classes`: `(class, class id, value offset, type)`. The index pass tallies
-/// their values with this too.
-pub fn boxed_classes(classes: &[Class], names: &[String], id_size: u32) -> Vec<(u32, u64, u32, Ty)> {
-    BOXED
-        .iter()
-        .filter_map(|&(name, ty)| {
-            let class = dump::class_named(classes, name)?;
-            let (offset, field_ty) =
-                dump::field_offset(classes, names, id_size, class, "value").filter(|field| field.1 == ty)?;
-            Some((class, classes[class as usize].id, offset, field_ty))
-        })
-        .collect()
+/// their values with this too. `is_value` tells a field called `value` by its place.
+pub fn boxed_classes(
+    classes: &Classes,
+    id_size: u32,
+    is_value: impl Fn(usize) -> bool,
+) -> Vec<(u32, u64, u32, Ty)> {
+    let boxed = BOXED.iter().filter_map(|&(name, ty)| {
+        let class = classes.named(name)?;
+        let value = classes.field_offset(id_size, class, &is_value);
+        let (offset, field_ty) = value.filter(|field| field.1 == ty)?;
+        Some((class, classes[class as usize].id, offset, field_ty))
+    });
+    boxed.collect()
 }
 
-/// Items sharing one hash: the lowest-ranked of them, how many, and the bytes of all but that one.
-struct HashGroup<T> {
+/// An array under the hash of its content, and the String it belongs to when it is one's.
+#[derive(Clone, Copy, Default)]
+struct Hashed {
     hash: u64,
-    first: T,
-    count: u64,
-    wasted: u64,
+    array: u32,
+    string: u32,
 }
 
-/// Group `items` by hash over the workers, each taking one share of the hashes and reading every item
-/// for it, so nothing is copied out. `hash` gets an item's place too; `None` leaves the item out.
-fn group_by_hash<T: Copy + Send + Sync>(
-    items: &[T],
-    hash: impl Fn(usize, T) -> Option<u64> + Sync,
-    rank: impl Fn(T) -> u32 + Sync,
-    bytes: impl Fn(T) -> u64 + Sync,
-) -> Vec<HashGroup<T>> {
-    let shares = parallel::threads();
-    let share_ids: Vec<usize> = (0..shares).collect();
-    parallel::items(&share_ids, |&share| {
-        let mut groups: FastMap<u64, (T, u64, u64)> = FastMap::default();
-        let mine = items.iter().enumerate().filter_map(|(at, &item)| Some((hash(at, item)?, item)));
-        for (hash, item) in mine.filter(|&(hash, _)| (hash >> 32) as usize % shares == share) {
-            let group = groups.entry(hash).or_insert((item, 0, 0));
-            if rank(item) < rank(group.0) {
-                group.0 = item;
-            }
-            group.1 += 1;
-            group.2 += bytes(item);
+/// Lists that arrays are spread over by hash: equal ones meet in one, and each is sorted on its own.
+const LISTS: usize = 256;
+
+fn list_of(hash: u64) -> usize {
+    (hash >> 32) as usize % LISTS
+}
+
+/// Group the arrays by content and keep the `keep` groups that waste most. `size` is what one copy takes.
+fn group(
+    objects: &Objects,
+    lists: &Lists<Hashed>,
+    keep: usize,
+    size: impl Fn(&Hashed) -> u64 + Sync,
+) -> Duplicates {
+    let most_first = |a: &DuplicateGroup, b: &DuplicateGroup| {
+        b.wasted.cmp(&a.wasted).then_with(|| objects.order(a.array, b.array))
+    };
+    let cut = |groups: &mut Vec<DuplicateGroup>| {
+        if groups.len() > keep {
+            groups.select_nth_unstable_by(keep, most_first);
+            groups.truncate(keep);
+            groups.shrink_to_fit();
         }
-        groups
-            .into_iter()
-            .map(|(hash, (first, count, total))| HashGroup {
-                hash,
-                first,
-                count,
-                wasted: total - bytes(first),
-            })
-            .collect::<Vec<_>>()
-    })
-    .into_iter()
-    .flatten()
-    .collect()
+    };
+    let none = || Duplicates { groups: Vec::new(), repeated: 0, wasted: 0, arrays: 0, distinct: 0 };
+    let all: Vec<usize> = (0..lists.len()).collect();
+    let parts = parallel::items_with(&all, Vec::new, |hashed: &mut Vec<Hashed>, &list| {
+        lists.copy(list, hashed);
+        hashed.sort_unstable_by_key(|hashed| (hashed.hash, hashed.array));
+        let mut part = none();
+        for same in hashed.chunk_by(|a, b| a.hash == b.hash) {
+            // Strings may share an array: it counts once.
+            let count = same.chunk_by(|a, b| a.array == b.array).count() as u64;
+            part.arrays += count;
+            part.distinct += 1;
+            if count > 1 {
+                let order = |a: &&Hashed, b: &&Hashed| {
+                    objects.order(a.array, b.array).then_with(|| objects.order(a.string, b.string))
+                };
+                let first = same.iter().min_by(order).expect("one at least");
+                let wasted = (count - 1) * size(first);
+                part.repeated += 1;
+                part.wasted += wasted;
+                let &Hashed { hash, array, string } = first;
+                part.groups.push(DuplicateGroup { array, string, hash, count, wasted });
+            }
+        }
+        cut(&mut part.groups);
+        part
+    });
+    let mut all = none();
+    for part in parts {
+        all.repeated += part.repeated;
+        all.wasted += part.wasted;
+        all.arrays += part.arrays;
+        all.distinct += part.distinct;
+        all.groups.extend(part.groups);
+    }
+    cut(&mut all.groups);
+    parallel::sort_by(&mut all.groups, most_first);
+    all
+}
+
+/// The Strings by the hashes of their arrays. They are sorted out before the dominators are looked for, which
+/// needs the room: only the hashes of arrays that belong to no String are kept.
+pub struct Texts<'d> {
+    objects: &'d Objects,
+    hashes: &'d ArrayHashes,
+    /// The arrays that belong to a String.
+    owned: Bits,
+    lists: Lists<Hashed>,
+    /// Strings and their arrays whose String hash the index pass left out.
+    left_out: Vec<(u32, u32)>,
+}
+
+impl<'d> Texts<'d> {
+    /// Look at every String. With a baseline their arrays have a String hash, which is the one to group by.
+    pub fn new(dump: &'d Dump, hashes: &'d ArrayHashes) -> Texts<'d> {
+        let (objects, lists) = (&dump.objects, Lists::new(LISTS));
+        let mut owned = Bits::new(objects.len());
+        let marks = owned.atomics();
+        let is_string = |shape: &Shape| shape.class == dump.string_class;
+        let baseline = hashes.has_strings();
+        let list = |at: usize| {
+            let BlockHashes { places, contents, strings } = hashes.of(at);
+            (places, if baseline { strings } else { contents })
+        };
+        let parts = objects.each_block(
+            || (lists.sender(), Vec::new()),
+            |(sender, near), at, block| {
+                // Where the hash of each array of this block is, by place: most Strings are next to theirs.
+                near.clear();
+                near.resize(block.len(), usize::MAX);
+                let (places, own) = list(at);
+                (0..).zip(places).for_each(|(index, &place)| near[usize::from(place)] = index);
+                let mut left_out = Vec::new();
+                block.places_of(objects.shapes(), is_string, |place| {
+                    let string = block.first + place;
+                    let Some(array) = string_array(dump, string) else { return };
+                    marks[array as usize / 64].fetch_or(1 << (array % 64), Relaxed);
+                    let hash = if let Some(&index) = near.get(array.wrapping_sub(block.first) as usize) {
+                        own.get(index).copied()
+                    } else {
+                        let other = objects.block_of(array);
+                        let place = (array - objects.blocks()[other].first) as u16;
+                        let (places, hashes) = list(other);
+                        places.binary_search(&place).ok().map(|index| hashes[index])
+                    };
+                    match hash {
+                        None | Some(0) => left_out.push((string, array)),
+                        Some(hash) => sender.send(list_of(hash), Hashed { hash, array, string }),
+                    }
+                });
+                left_out
+            },
+        );
+        Texts { objects, hashes, owned, lists, left_out: parts.concat() }
+    }
+
+    /// The ids of the arrays whose String hash was left out.
+    pub fn left_out(&self) -> Vec<u64> {
+        self.left_out.iter().map(|&(_, array)| self.objects.id(array as usize)).collect()
+    }
+
+    /// The arrays that belong to a String, by object.
+    pub fn into_owned(self) -> Bits {
+        self.owned
+    }
+
+    /// Group the Strings, given the String hash and the grouping one of those left out by the array's id, and
+    /// keep the `keep` biggest groups.
+    pub fn duplicates(&mut self, keep: usize, hashes_of: impl Fn(u64) -> Option<[u64; 2]>) -> Duplicates {
+        let objects = self.objects;
+        {
+            let mut sender = self.lists.sender();
+            for &(string, array) in &self.left_out {
+                if let Some([shown, content]) = hashes_of(objects.id(array as usize)) {
+                    let hash = if self.hashes.has_strings() { shown } else { content };
+                    sender.send(list_of(hash), Hashed { hash, array, string });
+                }
+            }
+        }
+        let bytes = |object: u32| u64::from(objects.shallow(object as usize));
+        group(objects, &self.lists, keep, |hashed| bytes(hashed.array) + bytes(hashed.string))
+    }
+}
+
+/// Group the live primitive arrays that are big enough by content, given the hashes of those that belong to
+/// no String, and keep the `keep` biggest groups. Smaller arrays have no hash.
+pub fn arrays(dump: &Dump, tree: &DominatorTree, hashes: &ArrayHashes, keep: usize) -> Duplicates {
+    let (objects, lists) = (&dump.objects, Lists::new(LISTS));
+    let least = dump.sizing.array_header + MIN_ARRAY_DATA_BYTES;
+    objects.each_block(
+        || (lists.sender(), Vec::new()),
+        |(sender, sizes), at, block| {
+            block.sizes(objects.shapes(), sizes);
+            let hashes = hashes.of(at);
+            for (&place, &hash) in hashes.places.iter().zip(hashes.contents) {
+                if tree.is_live(at, u32::from(place)) && sizes[usize::from(place)] >= least {
+                    let array = block.first + u32::from(place);
+                    sender.send(list_of(hash), Hashed { hash, array, string: dump::NONE });
+                }
+            }
+        },
+    );
+    group(objects, &lists, keep, |hashed| u64::from(objects.shallow(hashed.array as usize)))
 }
 
 impl Heap<'_> {
-    /// Group Strings by the content of their backing arrays.
-    pub fn duplicates(
-        &self,
-        pairs: &[(u32, u32)],
-        hash_of: impl Fn(u32) -> Option<u64> + Sync,
-    ) -> Duplicates {
-        // Each array once, with its first String: the pairs come in String order.
-        let (mut shared, mut first) = (Bits::new(self.dump.objects.len()), Bits::new(pairs.len()));
-        let mut seen = 0;
-        for (at, &(_, array)) in pairs.iter().enumerate() {
-            if !shared.get(array as usize) {
-                shared.set(array as usize);
-                first.set(at);
-                seen += 1;
-            }
-        }
-        drop(shared);
-        let groups = group_by_hash(
-            pairs,
-            |at, (_, array)| first.get(at).then(|| hash_of(array)).flatten(),
-            |(_, array)| array,
-            |(string, array)| self.shallow(array) + self.shallow(string),
-        );
-        let distinct = groups.len() as u64;
-        let mut out: Vec<DuplicateGroup> = groups
-            .into_iter()
-            .filter(|group| group.count > 1)
-            .map(|group| {
-                let (string, array) = group.first;
-                DuplicateGroup { string, array, hash: group.hash, count: group.count, wasted: group.wasted }
-            })
-            .collect();
-        out.sort_by(|a, b| b.wasted.cmp(&a.wasted).then(a.array.cmp(&b.array)));
-        Duplicates {
-            wasted: out.iter().map(|group| group.wasted).sum(),
-            groups: out,
-            strings: seen,
-            distinct,
-        }
-    }
-
-    /// Reachable primitive arrays of at least `MIN_ARRAY_DATA_BYTES` that no String owns.
-    pub fn hashable_arrays(&self, strings: &[(u32, u32)]) -> Vec<u32> {
-        let dump = self.dump;
-        let mut string_arrays = Bits::new(dump.objects.len());
-        for &(_, array) in strings {
-            string_arrays.set(array as usize);
-        }
-        parallel::ranges(dump.objects.len(), |lo, hi| {
-            (lo as u32..hi as u32)
-                .filter(|&object| {
-                    let record = dump.objects.get(object as usize);
-                    record.kind == Kind::PrimitiveArray
-                        && record.shallow >= dump.sizing.array_header + MIN_ARRAY_DATA_BYTES
-                })
-                .filter(|&object| self.reachable(object) && !string_arrays.get(object as usize))
-                .collect::<Vec<_>>()
-        })
-        .concat()
-    }
-
-    /// Group primitive arrays by content.
-    pub fn array_duplicates(
-        &self,
-        arrays: &[u32],
-        hash_of: impl Fn(u32) -> Option<u64> + Sync,
-    ) -> ArrayDuplicates {
-        let groups =
-            group_by_hash(arrays, |_, array| hash_of(array), |array| array, |array| self.shallow(array));
-        let distinct = groups.len() as u64;
-        let mut out: Vec<ArrayGroup> = groups
-            .into_iter()
-            .filter(|group| group.count > 1)
-            .map(|group| ArrayGroup { array: group.first, count: group.count, wasted: group.wasted })
-            .collect();
-        out.sort_by(|a, b| b.wasted.cmp(&a.wasted).then(a.array.cmp(&b.array)));
-        ArrayDuplicates {
-            wasted: out.iter().map(|group| group.wasted).sum(),
-            groups: out,
-            arrays: arrays.len() as u64,
-            distinct,
-        }
-    }
-
     /// The boxed classes present: `(class, class id, value offset, type)`.
     pub fn boxed_classes(&self) -> Vec<(u32, u64, u32, Ty)> {
-        boxed_classes(&self.dump.classes, &self.dump.names, self.dump.header.id_size)
+        let Dump { classes, value_label, header, .. } = self.dump;
+        boxed_classes(classes, header.id_size, |place| classes.field_at(place).name == *value_label)
     }
 
-    /// Boxed duplicates from the tallies the index or detail pass made, in one pass over them: a heap
-    /// can hold a hundred million distinct values.
-    pub fn boxed(&self, tallies: &FastMap<(u32, u64), u64>) -> Vec<BoxedRow> {
-        let mut by_class: FastMap<u32, BoxedRow> = FastMap::default();
-        for (&(class, bits), &count) in tallies {
-            let row = by_class.entry(class).or_insert_with(|| BoxedRow {
+    /// The boxed classes with values that repeat, those that waste most first.
+    pub fn boxed(&self) -> Vec<BoxedRow> {
+        let rows = self.dump.boxed.iter().map(|tally| {
+            // Every instance but one of each value is a copy.
+            let shallow = u64::from(self.dump.classes[tally.class as usize].shallow);
+            let &Tally { class, instances, distinct, ref top } = tally;
+            BoxedRow {
                 class,
-                instances: 0,
-                distinct: 0,
-                wasted: 0,
-                top: Vec::new(),
-            });
-            row.instances += count;
-            row.distinct += 1;
-            // Most repeated first, the smaller value first among equals.
-            let before = |&(top_bits, top_count): &(u64, u64)| (top_count, bits) > (count, top_bits);
-            let at = row.top.partition_point(before);
-            if at < BOXED_TOP {
-                row.top.insert(at, (bits, count));
-                row.top.truncate(BOXED_TOP);
+                instances,
+                distinct,
+                wasted: (instances - distinct) * shallow,
+                top: top.clone(),
             }
-        }
-        let mut rows: Vec<BoxedRow> = by_class
-            .into_values()
-            .map(|mut row| {
-                // Every instance but one of each value is a copy.
-                let shallow = u64::from(self.dump.classes[row.class as usize].shallow);
-                row.wasted = (row.instances - row.distinct) * shallow;
-                row
-            })
-            .filter(|row| row.wasted > 0)
-            .collect();
+        });
+        let mut rows: Vec<BoxedRow> = rows.filter(|row| row.wasted > 0).collect();
         rows.sort_by(|a, b| b.wasted.cmp(&a.wasted).then(a.class.cmp(&b.class)));
         rows
     }

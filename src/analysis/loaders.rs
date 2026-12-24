@@ -1,8 +1,9 @@
 //! Class loaders: what their classes hold, which look stale after a reload, and how to name one.
 
-use super::{ClassRow, Heap, dense_ids};
-use crate::dump::{FastMap, NONE};
-use crate::parallel;
+use std::cmp::Ordering;
+
+use super::{ClassRow, Heap, LOADERS, dense_ids};
+use crate::dump::{Dump, FastMap, NONE};
 
 /// One class loader and what its classes amount to.
 #[derive(Default)]
@@ -32,43 +33,34 @@ pub struct Stale {
     pub owns: u64,
 }
 
-impl Heap<'_> {
-    /// Loader index per class, and the loader objects in that order.
-    fn loader_groups(&self) -> (Vec<u32>, Vec<u32>) {
-        let dump = self.dump;
-        dense_ids(
-            dump.classes.iter().map(|class| {
-                if class.loader == 0 { NONE } else { dump.lookup(class.loader).unwrap_or(NONE) }
-            }),
-        )
-    }
+/// Loader index per class, and the loader objects in that order, `NONE` for the bootstrap loader and any that
+/// the dump does not contain.
+pub fn groups(dump: &Dump) -> (Vec<u32>, Vec<u32>) {
+    // Many classes share a loader: each is looked up once.
+    let (by_id, ids) = dense_ids(dump.classes.iter().map(|class| class.loader));
+    let objects: Vec<u32> =
+        ids.iter().map(|&id| if id == 0 { NONE } else { dump.lookup(id).unwrap_or(NONE) }).collect();
+    dense_ids(by_id.iter().map(|&id| objects[id as usize]))
+}
 
-    /// Reachable instances per class.
-    fn live_per_class(&self) -> Vec<u64> {
-        let classes = self.dump.classes.len();
-        let parts = parallel::ranges(self.dump.objects.len(), |lo, hi| {
-            let mut counts = vec![0u64; classes];
-            for object in lo as u32..hi as u32 {
-                if self.reachable(object) {
-                    counts[self.class(object) as usize] += 1;
-                }
-            }
-            counts
-        });
-        (0..classes).map(|class| parts.iter().map(|part| part[class]).sum()).collect()
+impl Heap<'_> {
+    /// Loaders by id, the bootstrap one last.
+    fn loader_order(&self, a: u32, b: u32) -> Ordering {
+        match (a == NONE, b == NONE) {
+            (false, false) => self.dump.objects.order(a, b),
+            (a, b) => a.cmp(&b),
+        }
     }
 
     /// Every loader with classes, by what its classes retain.
     pub fn loaders(&self, histogram: &[ClassRow]) -> Vec<LoaderRow> {
-        let dump = self.dump;
-        let (loader_index, loaders) = self.loader_groups();
-        let owns = self.grouped_retained(|object| loader_index[self.class(object) as usize], loaders.len());
-        let live = self.live_per_class();
+        let (dump, census, loader_index) = (self.dump, &self.census, &self.loader_of);
         let by_class: FastMap<u32, &ClassRow> = histogram.iter().map(|row| (row.class, row)).collect();
-        let mut rows: Vec<LoaderRow> = loaders
+        let mut rows: Vec<LoaderRow> = self
+            .loaders
             .iter()
-            .zip(owns)
-            .map(|(&loader, owns)| LoaderRow {
+            .zip(&census.grouped[LOADERS])
+            .map(|(&loader, &owns)| LoaderRow {
                 object: loader,
                 retained: if loader == NONE { 0 } else { self.retained(loader) },
                 owns,
@@ -78,7 +70,7 @@ impl Heap<'_> {
         let mut by_name: FastMap<&str, Vec<u32>> = FastMap::default();
         for (class_idx, class) in dump.classes.iter().enumerate() {
             let row = &mut rows[loader_index[class_idx] as usize];
-            row.live += live[class_idx];
+            row.live += census.live[class_idx];
             if !class.dumped {
                 continue;
             }
@@ -87,7 +79,7 @@ impl Heap<'_> {
                 row.instances += class_row.instances;
                 row.shallow += class_row.shallow;
             }
-            by_name.entry(&class.name).or_default().push(loader_index[class_idx]);
+            by_name.entry(dump.classes.name(class_idx as u32)).or_default().push(loader_index[class_idx]);
         }
         for indices in by_name.values().filter(|indices| indices.len() > 1) {
             for &index in indices {
@@ -96,7 +88,8 @@ impl Heap<'_> {
         }
         rows.retain(|row| row.classes > 0);
         rows.sort_by(|a, b| {
-            b.owns.cmp(&a.owns).then(b.classes.cmp(&a.classes)).then(a.object.cmp(&b.object))
+            let ties = b.owns.cmp(&a.owns).then(b.classes.cmp(&a.classes));
+            ties.then_with(|| self.loader_order(a.object, b.object))
         });
         rows
     }
@@ -104,13 +97,12 @@ impl Heap<'_> {
     /// Loaders that share class names with another loader and lost the live
     /// instances to it, or whose classes (two or more) have no live instances.
     pub fn stale_loaders(&self, rows: &[LoaderRow]) -> Vec<Stale> {
-        let dump = self.dump;
-        let (loader_index, loaders) = self.loader_groups();
+        let (dump, live_of) = (self.dump, &self.census.live);
+        let (loader_index, loaders) = (&self.loader_of, &self.loaders);
         // Per class name: the loader whose class has the most live instances.
-        let live_of = self.live_per_class();
         let mut by_name: FastMap<&str, Vec<u32>> = FastMap::default();
-        for (class_idx, class) in dump.classes.iter().enumerate().filter(|(_, class)| class.dumped) {
-            by_name.entry(&class.name).or_default().push(class_idx as u32);
+        for (class, _) in (0..).zip(dump.classes.iter()).filter(|(_, class)| class.dumped) {
+            by_name.entry(dump.classes.name(class)).or_default().push(class);
         }
         let mut lost = vec![0u64; loaders.len()];
         for classes in by_name.values().filter(|classes| classes.len() > 1) {
@@ -141,7 +133,10 @@ impl Heap<'_> {
                 })
             })
             .collect();
-        out.sort_by(|a, b| b.owns.cmp(&a.owns).then(b.classes.cmp(&a.classes)).then(a.object.cmp(&b.object)));
+        out.sort_by(|a, b| {
+            let ties = b.owns.cmp(&a.owns).then(b.classes.cmp(&a.classes));
+            ties.then_with(|| self.loader_order(a.object, b.object))
+        });
         out
     }
 
